@@ -3,10 +3,10 @@
 Der Windows-Installer wird als GitHub-Release-Datei bereitgestellt, damit die
 große EXE nicht als reguläre Git-Datei gespeichert werden muss.
 
-## Version 1.1.1
+## Version 1.1.7
 
-Der Build erzeugt `dist\installer\EventTechBarcodeManager-Setup-1.1.1.exe`.
-Ein GitHub-Downloadlink ist erst verfügbar, wenn diese Datei als Asset zum Release v1.1.1 hochgeladen wurde.
+Der Build erzeugt `dist\installer\EventTechBarcodeManager-Setup-1.1.7.exe`.
+Ein GitHub-Downloadlink ist erst verfügbar, wenn diese Datei als Asset zum Release v1.1.7 hochgeladen wurde.
 
 ## Versionsschema
 

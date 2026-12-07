@@ -27,7 +27,28 @@ erst beim Anklicken an Google übermittelt und muss anhand des exakten Modells g
 Im selben Dialog öffnet **DMX-Modi und Kanäle bearbeiten** den DMX-Editor. Dort lassen sich mehrere Modi
 mit jeweils bis zu 512 Kanälen anlegen, umbenennen und entfernen. Pro Kanal können Nummer, Funktion,
 Wertebereich und Beschreibung gepflegt werden. Die Änderungen werden erst mit dem Artikel gespeichert;
-vorhandene Modus- und Kanal-IDs bleiben beim Bearbeiten erhalten.
+vorhandene Modus- und Kanal-IDs bleiben beim Bearbeiten erhalten. Tabellen lassen sich als CSV, TSV, TXT,
+Excel-XLSX oder textbasiertes PDF importieren; kopierte Tabellen sowie GDTF- und QLC+-Fixture-Dateien
+(`.qxf`) können ebenfalls eingelesen werden. QLC+-Profile aus Version 4 und 5 werden versionsoffen
+ausgewertet und alle enthaltenen Modi übernommen. Erkannte Kanäle erscheinen erst in einer Vorschau und
+werden als zusätzliche Modi übernommen, ohne bestehende zu ersetzen. GDTF-Dateien mit mehreren DMX-Breaks
+werden getrennt importiert.
+
+Unter **Einstellungen → DMX-Websuche** wird ein Schlüssel für die
+[Brave Search API](https://api-dashboard.search.brave.com/register) hinterlegt. Der Schlüssel wird im
+lokalen Betriebssystem-Schlüsselbund geschützt. Erst beim Start der Suche werden Hersteller und Modell
+an Brave übertragen. Die Brave-Schnellstartanleitung verlangt eine Kreditkarte, um einen Plan zu aktivieren;
+der Search-Plan enthält laut aktueller Preisseite monatlich $5 Guthaben. Suchtreffer werden nicht automatisch
+als DMX-Daten gespeichert: Quellen lassen sich im Browser prüfen und eine passende Datei anschließend
+importieren. **GDTF Share öffnen** führt zur GDTF-Bibliothek; dort ist gegebenenfalls eine Anmeldung
+erforderlich. Bild-OCR und gescannte PDFs werden derzeit nicht unterstützt.
+
+Im DMX-Editor kannst du außerdem **Fixture-Kataloge ohne API-Key durchsuchen**. Die App sucht in der
+Open Fixture Library (deren Archiv wird lokal zwischengespeichert), in Fixture.ID und in den öffentlichen
+DMXIS-Fixture-Profilen. Avolites Fixture Finder und ChamSys Fixture Finder werden als offizielle
+Browser-Suchen angeboten, wenn keine verlässliche direkte Abfrage verfügbar ist. Angezeigte Kanalnamen
+und Modi sind Suchhinweise und werden nicht ungeprüft gespeichert; kontrolliere das Profil beim Anbieter,
+bevor du es importierst oder verwendest. Bei nicht erreichbaren Katalogen zeigt die App eine Warnung an.
 
 ## Eventplanung
 
@@ -225,7 +246,7 @@ build.bat
 ```
 
 Die portable Anwendung wird unter `dist\EventTechBarcodeManager` erzeugt. Mit installiertem Inno Setup 6
-erstellt das Skript zusätzlich `dist\installer\EventTechBarcodeManager-Setup-1.1.1.exe`. Der Build verwendet
+erstellt das Skript zusätzlich `dist\installer\EventTechBarcodeManager-Setup-1.1.5.exe`. Der Build verwendet
 zuerst die lokale virtuelle Umgebung, danach Python aus dem PATH oder den Python-Launcher.
 
 Der Installer erlaubt die Installation nur für den aktuellen Benutzer ohne Administratorrechte oder für alle

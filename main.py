@@ -12,7 +12,7 @@ from PySide6.QtCore import Qt, QObject, Signal, QThread, QTimer, QUrl, QDate
 from PySide6.QtGui import QAction, QKeySequence, QPixmap, QBrush, QColor, QFont, QPen, QPainter, QDesktopServices
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QListWidget,
-    QStackedWidget, QLabel, QPushButton, QTableWidget, QTableWidgetItem,
+    QStackedWidget, QLabel, QPushButton, QTableWidget, QTableWidgetItem, QListWidgetItem,
     QLineEdit, QFormLayout, QDialog, QDialogButtonBox, QComboBox, QTextEdit, QCheckBox,
     QFileDialog, QMessageBox, QSpinBox, QTabWidget, QSplitter,
     QInputDialog, QGraphicsView, QGraphicsScene, QAbstractItemView,
@@ -26,6 +26,8 @@ from modules.warehouse import warehouse_path
 from modules.rack_graphic import RackGraphic
 from modules.scanner import ScannerReader
 from modules.dmx import load_article_modes, validate_article_modes
+from modules.dmx_import import parse_dmx_import_file, parse_dmx_text
+from modules.dmx_lookup import search_dmx_profiles, search_fixture_catalogs
 from modules.live_camera import LiveCameraScanner
 from modules.barcode import (
     generate_unique_code, render_barcode_png, create_label_pdf,
@@ -111,6 +113,41 @@ class UpdateWorker(QThread):
             self.completed.emit(result)
 
 
+class DmxSearchWorker(QThread):
+    completed = Signal(object)
+    failed = Signal(str)
+
+    def __init__(self, query: str, api_key: str, parent=None):
+        super().__init__(parent)
+        self.query = query
+        self.api_key = api_key
+
+    def run(self):
+        try:
+            results = search_dmx_profiles(self.query, self.api_key)
+        except Exception as exc:
+            self.failed.emit(str(exc))
+        else:
+            self.completed.emit(results)
+
+
+class DmxCatalogSearchWorker(QThread):
+    completed = Signal(object)
+    failed = Signal(str)
+
+    def __init__(self, query: str, parent=None):
+        super().__init__(parent)
+        self.query = query
+
+    def run(self):
+        try:
+            results, warnings = search_fixture_catalogs(self.query)
+        except Exception as exc:
+            self.failed.emit(str(exc))
+        else:
+            self.completed.emit({"results": results, "warnings": warnings})
+
+
 class SyncConflictDialog(QDialog):
     def __init__(self, conflicts: list[dict], parent=None):
         super().__init__(parent)
@@ -188,13 +225,141 @@ QPushButton:disabled { background: #555b60; }
 """
 
 
+class DmxImportPreviewDialog(QDialog):
+    def __init__(self, modes: list[dict], source: str, parent=None):
+        super().__init__(parent)
+        self.modes = deepcopy(modes)
+        self.setWindowTitle("DMX-Import prüfen")
+        self.resize(900, 560)
+        layout = QVBoxLayout(self)
+        summary = QLabel(
+            f"{len(modes)} Modus/Modi mit "
+            f"{sum(len(mode['channels']) for mode in modes)} erkannten Kanälen aus {source}. "
+            "Die vorhandenen Modi werden nicht ersetzt."
+        )
+        summary.setWordWrap(True)
+        layout.addWidget(summary)
+        columns = QHBoxLayout()
+        self.mode_list = QListWidget()
+        self.mode_list.currentRowChanged.connect(self._show_mode)
+        for mode in modes:
+            self.mode_list.addItem(
+                f"{mode['name']} ({len(mode['channels'])}/{mode['channel_count']} Kanäle)"
+            )
+        self.channel_table = QTableWidget(0, 5)
+        self.channel_table.setHorizontalHeaderLabels(
+            ["Kanal", "Funktion", "Min.-Wert", "Max.-Wert", "Beschreibung"]
+        )
+        self.channel_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.channel_table.horizontalHeader().setStretchLastSection(True)
+        columns.addWidget(self.mode_list, 1)
+        columns.addWidget(self.channel_table, 3)
+        layout.addLayout(columns)
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        buttons.button(QDialogButtonBox.Ok).setText("Import übernehmen")
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+        if modes:
+            self.mode_list.setCurrentRow(0)
+
+    def _show_mode(self, index: int):
+        mode = self.modes[index] if 0 <= index < len(self.modes) else None
+        channels = mode["channels"] if mode else []
+        self.channel_table.setRowCount(len(channels))
+        for row, channel in enumerate(channels):
+            values = (
+                channel["channel_number"],
+                channel["function_name"],
+                channel["value_min"],
+                channel["value_max"],
+                channel["description"],
+            )
+            for column, value in enumerate(values):
+                self.channel_table.setItem(row, column, QTableWidgetItem(str(value)))
+
+
+class DmxPasteDialog(QDialog):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("DMX-Tabelle einfügen")
+        self.resize(700, 460)
+        layout = QVBoxLayout(self)
+        layout.addWidget(QLabel(
+            "Füge eine Tabelle mit Spaltenüberschriften oder Zeilen wie „Kanal  Funktion“ ein."
+        ))
+        self.text = QTextEdit()
+        self.text.setPlaceholderText("Kanal\tFunktion\tBeschreibung\n1\tDimmer\tHelligkeit")
+        layout.addWidget(self.text)
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        buttons.button(QDialogButtonBox.Ok).setText("Tabelle erkennen")
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+
+class DmxSearchResultsDialog(QDialog):
+    def __init__(self, results: list[dict], parent=None, warnings: list[str] | None = None):
+        super().__init__(parent)
+        self.results = results
+        self.setWindowTitle("DMX-Websuche: Ergebnisse")
+        self.resize(760, 500)
+        layout = QVBoxLayout(self)
+        layout.addWidget(QLabel(
+            "Wähle ein Hersteller-Ergebnis. Die App importiert Suchtreffer nicht ungeprüft; "
+            "lade die Tabelle herunter und importiere anschließend die Datei."
+        ))
+        if warnings:
+            warning_label = QLabel("Einige Kataloge waren nicht erreichbar:\n" + "\n".join(
+                f"- {warning}" for warning in warnings
+            ))
+            warning_label.setWordWrap(True)
+            layout.addWidget(warning_label)
+        self.result_list = QListWidget()
+        for result in results:
+            item = QListWidgetItem(
+                f"{result['title']}\n{result['snippet']}\n{result['link']}"
+            )
+            item.setData(Qt.UserRole, result["link"])
+            item.setToolTip(result["link"])
+            self.result_list.addItem(item)
+        self.result_list.itemDoubleClicked.connect(lambda _item: self._open_selected())
+        layout.addWidget(self.result_list)
+        buttons = QDialogButtonBox(QDialogButtonBox.Open | QDialogButtonBox.Close)
+        buttons.button(QDialogButtonBox.Open).setText("Ergebnis im Browser öffnen")
+        buttons.button(QDialogButtonBox.Open).clicked.connect(self._open_selected)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+        if results:
+            self.result_list.setCurrentRow(0)
+
+    def _open_selected(self):
+        item = self.result_list.currentItem()
+        if not item:
+            QMessageBox.information(self, "DMX-Websuche", "Wähle zuerst ein Suchergebnis.")
+            return
+        if not QDesktopServices.openUrl(QUrl(item.data(Qt.UserRole))):
+            QMessageBox.warning(
+                self, "DMX-Websuche", "Das Suchergebnis konnte nicht im Standardbrowser geöffnet werden."
+            )
+
+
 class DmxModesDialog(QDialog):
-    def __init__(self, modes: list[dict], parent=None):
+    def __init__(
+        self,
+        modes: list[dict],
+        parent=None,
+        db: Database | None = None,
+        search_query: str = "",
+    ):
         super().__init__(parent)
         self.setWindowTitle("DMX-Modi und Kanäle")
         self.resize(1050, 620)
         self.modes = deepcopy(modes)
         self.current_mode_index = -1
+        self.db = db
+        self.search_query = search_query.strip()
+        self._dmx_search_worker = None
 
         self.mode_list = QListWidget()
         self.mode_list.currentRowChanged.connect(self._select_mode)
@@ -231,6 +396,23 @@ class DmxModesDialog(QDialog):
         mode_column.addWidget(QLabel("DMX-Modi"))
         mode_column.addWidget(self.mode_list)
         mode_column.addLayout(mode_buttons)
+        import_buttons = QVBoxLayout()
+        import_file = QPushButton("Tabelle / GDTF-Datei importieren")
+        import_file.clicked.connect(self._import_file)
+        paste_table = QPushButton("Tabelle / Text einfügen")
+        paste_table.clicked.connect(self._paste_table)
+        open_gdtf = QPushButton("GDTF Share öffnen")
+        open_gdtf.clicked.connect(self._open_gdtf_share)
+        self._online_search_button = QPushButton("Online nach Fixture-Daten suchen")
+        self._online_search_button.clicked.connect(self._search_online)
+        self._catalog_search_button = QPushButton("Fixture-Kataloge ohne API-Key durchsuchen")
+        self._catalog_search_button.clicked.connect(self._search_catalogs)
+        import_buttons.addWidget(import_file)
+        import_buttons.addWidget(paste_table)
+        import_buttons.addWidget(open_gdtf)
+        import_buttons.addWidget(self._catalog_search_button)
+        import_buttons.addWidget(self._online_search_button)
+        mode_column.addLayout(import_buttons)
         channel_column = QVBoxLayout()
         channel_column.addWidget(QLabel("Kanäle des ausgewählten Modus"))
         channel_column.addWidget(self.channel_table)
@@ -246,6 +428,170 @@ class DmxModesDialog(QDialog):
         layout.addLayout(columns)
         layout.addWidget(buttons)
         self._refresh_modes(0, store=False)
+
+    def _accept_import(self, imported_modes: list[dict], source: str):
+        preview = DmxImportPreviewDialog(imported_modes, source, self)
+        if not preview.exec():
+            return
+        self._store_current_mode()
+        self.modes.extend(preview.modes)
+        self._refresh_modes(len(self.modes) - len(preview.modes), store=False)
+        QMessageBox.information(
+            self,
+            "DMX-Import",
+            f"{len(preview.modes)} Modus/Modi wurden hinzugefügt. "
+            "Vorhandene Modi blieben unverändert.",
+        )
+
+    def _import_file(self):
+        path, _ = QFileDialog.getOpenFileName(
+            self,
+            "DMX-Tabelle oder Fixture-Datei importieren",
+            "",
+            "DMX-, Tabellen- und Fixture-Dateien (*.csv *.tsv *.txt *.xlsx *.pdf *.gdtf *.qxf);;"
+            "QLC+ Fixture-Dateien (*.qxf);;"
+            "Alle Dateien (*.*)",
+        )
+        if not path:
+            return
+        try:
+            imported_modes = parse_dmx_import_file(path)
+        except Exception as exc:
+            QMessageBox.warning(self, "DMX-Import fehlgeschlagen", str(exc))
+            return
+        self._accept_import(imported_modes, Path(path).name)
+
+    def _paste_table(self):
+        dialog = DmxPasteDialog(self)
+        if not dialog.exec():
+            return
+        try:
+            imported_modes = parse_dmx_text(
+                dialog.text.toPlainText(),
+                self.search_query or "Eingefügter Modus",
+            )
+        except ValueError as exc:
+            QMessageBox.warning(self, "DMX-Tabelle nicht erkannt", str(exc))
+            return
+        self._accept_import(imported_modes, "eingefügter Text")
+
+    def _open_gdtf_share(self):
+        if not QDesktopServices.openUrl(QUrl("https://gdtf-share.com/")):
+            QMessageBox.warning(
+                self, "GDTF Share", "GDTF Share konnte nicht im Standardbrowser geöffnet werden."
+            )
+
+    def _search_online(self):
+        if not self.db:
+            QMessageBox.warning(self, "DMX-Websuche", "Die lokale Artikeldatenbank ist nicht verfügbar.")
+            return
+        if self._dmx_search_worker and self._dmx_search_worker.isRunning():
+            return
+        if not self.search_query:
+            QMessageBox.information(
+                self,
+                "DMX-Websuche",
+                "Bitte zuerst beim Artikel Hersteller und Modell eintragen.",
+            )
+            return
+        protected_key = self.db.query(
+            "SELECT value FROM settings WHERE key='dmx_brave_api_key_protected'"
+        )
+        if not protected_key:
+            QMessageBox.information(
+                self,
+                "DMX-Websuche",
+                "Richte zuerst den Brave Search API-Key unter Einstellungen → DMX-Websuche ein.",
+            )
+            return
+        try:
+            api_key = unprotect_secret(protected_key[0]["value"])
+        except Exception as exc:
+            QMessageBox.warning(
+                self, "DMX-Websuche", f"Brave API-Key konnte nicht entschlüsselt werden: {exc}"
+            )
+            return
+        query = f"{self.search_query} DMX channel mode manual fixture"
+        self._online_search_button.setEnabled(False)
+        self._catalog_search_button.setEnabled(False)
+        self._online_search_button.setText("Suche läuft …")
+        worker = DmxSearchWorker(query, api_key, self)
+        worker.completed.connect(self._online_search_completed)
+        worker.failed.connect(self._online_search_failed)
+        self._dmx_search_worker = worker
+        worker.start()
+
+    def _search_catalogs(self):
+        if self._dmx_search_worker and self._dmx_search_worker.isRunning():
+            return
+        if not self.search_query:
+            QMessageBox.information(
+                self,
+                "Fixture-Kataloge",
+                "Bitte zuerst beim Artikel Hersteller und Modell eintragen.",
+            )
+            return
+        self._catalog_search_button.setEnabled(False)
+        self._online_search_button.setEnabled(False)
+        self._catalog_search_button.setText("Fixture-Kataloge werden durchsucht …")
+        worker = DmxCatalogSearchWorker(self.search_query, self)
+        worker.completed.connect(self._catalog_search_completed)
+        worker.failed.connect(self._online_search_failed)
+        self._dmx_search_worker = worker
+        worker.start()
+
+    def _online_search_completed(self, results):
+        worker = self._dmx_search_worker
+        if worker and not worker.isFinished():
+            QTimer.singleShot(50, lambda results=results: self._online_search_completed(results))
+            return
+        self._dmx_search_worker = None
+        if worker:
+            worker.deleteLater()
+        self._online_search_button.setEnabled(True)
+        self._catalog_search_button.setEnabled(True)
+        self._online_search_button.setText("Online nach Fixture-Daten suchen")
+        if not results:
+            QMessageBox.information(self, "DMX-Websuche", "Keine passenden Suchergebnisse gefunden.")
+            return
+        dialog = DmxSearchResultsDialog(results, self)
+        dialog.exec()
+
+    def _catalog_search_completed(self, response):
+        worker = self._dmx_search_worker
+        if worker and not worker.isFinished():
+            QTimer.singleShot(
+                50,
+                lambda response=response: self._catalog_search_completed(response),
+            )
+            return
+        self._dmx_search_worker = None
+        if worker:
+            worker.deleteLater()
+        self._online_search_button.setEnabled(True)
+        self._catalog_search_button.setEnabled(True)
+        self._online_search_button.setText("Online nach Fixture-Daten suchen")
+        self._catalog_search_button.setText("Fixture-Kataloge ohne API-Key durchsuchen")
+        dialog = DmxSearchResultsDialog(
+            response["results"],
+            self,
+            response["warnings"],
+        )
+        dialog.exec()
+
+    def _online_search_failed(self, message: str):
+        worker = self._dmx_search_worker
+        if worker and not worker.isFinished():
+            QTimer.singleShot(50, lambda message=message: self._online_search_failed(message))
+            return
+        self._dmx_search_worker = None
+        if worker:
+            worker.deleteLater()
+        self._online_search_button.setEnabled(True)
+        self._catalog_search_button.setEnabled(True)
+        self._online_search_button.setText("Online nach Fixture-Daten suchen")
+        self._catalog_search_button.setText("Fixture-Kataloge ohne API-Key durchsuchen")
+        QMessageBox.warning(self, "DMX-Websuche fehlgeschlagen", message)
 
     def _store_current_mode(self):
         index = self.current_mode_index
@@ -412,6 +758,11 @@ class DmxModesDialog(QDialog):
         self._store_current_mode()
 
     def _accept_changes(self):
+        if self._dmx_search_worker and self._dmx_search_worker.isRunning():
+            QMessageBox.information(
+                self, "DMX-Websuche läuft", "Bitte warte, bis die Websuche abgeschlossen ist."
+            )
+            return
         self._store_current_mode()
         try:
             self.modes = validate_article_modes(self.modes)
@@ -419,6 +770,25 @@ class DmxModesDialog(QDialog):
             QMessageBox.warning(self, "DMX-Modi", str(exc))
             return
         self.accept()
+
+    def reject(self):
+        if self._dmx_search_worker and self._dmx_search_worker.isRunning():
+            QMessageBox.information(
+                self, "DMX-Websuche läuft", "Bitte warte, bis die Websuche abgeschlossen ist."
+            )
+            return
+        super().reject()
+
+    def closeEvent(self, event):
+        if self._dmx_search_worker and self._dmx_search_worker.isRunning():
+            QMessageBox.information(
+                self,
+                "DMX-Websuche läuft",
+                "Bitte warte, bis die Websuche abgeschlossen ist.",
+            )
+            event.ignore()
+            return
+        super().closeEvent(event)
 
 
 class ArticleDialog(QDialog):
@@ -501,7 +871,12 @@ class ArticleDialog(QDialog):
         }
 
     def edit_dmx_modes(self):
-        dialog = DmxModesDialog(self.dmx_modes, self)
+        search_query = " ".join(
+            value.strip()
+            for value in (self.manufacturer.text(), self.model.text(), self.name.text())
+            if value.strip()
+        )
+        dialog = DmxModesDialog(self.dmx_modes, self, self.db, search_query)
         if dialog.exec():
             self.dmx_modes = dialog.modes
             self._refresh_dmx_summary()
@@ -3159,6 +3534,50 @@ class MainWindow(QMainWindow):
         update_layout.addStretch()
         tabs.addTab(update_tab, "Software-Update")
 
+        dmx_search_tab = QWidget()
+        dmx_search_layout = QVBoxLayout(dmx_search_tab)
+        catalog_info = QLabel(
+            "Die öffentliche Fixture-Katalogsuche im DMX-Editor benötigt keinen API-Key. "
+            "Open Fixture Library, Fixture.ID und DMXIS werden direkt abgefragt; Avolites und ChamSys "
+            "öffnen ihre offiziellen Suchseiten."
+        )
+        catalog_info.setWordWrap(True)
+        dmx_search_layout.addWidget(catalog_info)
+        dmx_search_info = QLabel(
+            "Die Online-Suche verwendet die Brave Search API und zeigt normale Webtreffer. Erstelle einen "
+            "<a href='https://api-dashboard.search.brave.com/register'>Brave API-Key</a> und hinterlege ihn "
+            "unten. Brave verlangt zum Aktivieren eines Plans eine Kreditkarte; laut aktueller Preisseite "
+            "enthält der Search-Plan monatlich $5 Guthaben. Erst beim Suchen werden Hersteller und Modell "
+            "an Brave übertragen. Der Schlüssel wird lokal geschützt."
+        )
+        dmx_search_info.setWordWrap(True)
+        dmx_search_info.setOpenExternalLinks(True)
+        dmx_search_layout.addWidget(dmx_search_info)
+        dmx_search_form = QFormLayout()
+        self.dmx_brave_api_key = QLineEdit()
+        self.dmx_brave_api_key.setEchoMode(QLineEdit.Password)
+        self.dmx_brave_api_key.setPlaceholderText("Brave Search API-Key")
+        saved_dmx_key = self.read_setting("dmx_brave_api_key_protected")
+        if saved_dmx_key:
+            try:
+                self.dmx_brave_api_key.setText(unprotect_secret(saved_dmx_key))
+            except Exception as exc:
+                self.dmx_brave_api_key.setPlaceholderText(
+                    f"Gespeicherter Schlüssel nicht lesbar: {exc}"
+                )
+        dmx_search_form.addRow("Brave Search API-Key", self.dmx_brave_api_key)
+        dmx_search_layout.addLayout(dmx_search_form)
+        self.dmx_search_status = QLabel("Brave-Suche ist noch nicht eingerichtet.")
+        if saved_dmx_key:
+            self.dmx_search_status.setText("Brave-Sucheinstellungen sind gespeichert.")
+        self.dmx_search_status.setWordWrap(True)
+        dmx_search_layout.addWidget(self.dmx_search_status)
+        save_dmx_search = QPushButton("DMX-Websuche speichern")
+        save_dmx_search.clicked.connect(self.save_dmx_search_settings)
+        dmx_search_layout.addWidget(save_dmx_search)
+        dmx_search_layout.addStretch()
+        tabs.addTab(dmx_search_tab, "DMX-Websuche")
+
         backup_tab = QWidget()
         backup_layout = QVBoxLayout(backup_tab)
         backup = QPushButton("Manuelles Datenbank-Backup")
@@ -3177,6 +3596,32 @@ class MainWindow(QMainWindow):
     def read_setting(self, key: str) -> str:
         rows = self.db.query("SELECT value FROM settings WHERE key=?", (key,))
         return rows[0]["value"] if rows else ""
+
+    def save_dmx_search_settings(self):
+        api_key = self.dmx_brave_api_key.text().strip()
+        existing_key = self.read_setting("dmx_brave_api_key_protected")
+        if not api_key and not existing_key:
+            message = "Trage einen Brave Search API-Key ein."
+            self.dmx_search_status.setText(message)
+            QMessageBox.warning(self, "DMX-Websuche", message)
+            return
+        try:
+            if api_key:
+                protected_key = protect_secret(api_key)
+                self.db.execute(
+                    "INSERT INTO settings(key,value) VALUES('dmx_brave_api_key_protected',?) "
+                    "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                    (protected_key,),
+                )
+        except Exception as exc:
+            message = f"DMX-Websuche konnte nicht sicher gespeichert werden: {exc}"
+            self.dmx_search_status.setText(message)
+            QMessageBox.critical(self, "DMX-Websuche", message)
+            return
+        self.dmx_search_status.setText(
+            "Brave-Sucheinstellungen gespeichert; der API-Key liegt geschützt im lokalen Schlüsselbund."
+        )
+        QMessageBox.information(self, "DMX-Websuche", self.dmx_search_status.text())
 
     def check_for_updates(self):
         if self._update_worker and self._update_worker.isRunning():

@@ -1,5 +1,5 @@
 #define AppName "EventTech Barcode Manager"
-#define AppVersion "1.1.1"
+#define AppVersion "1.1.7"
 #define AppExeName "EventTechBarcodeManager.exe"
 #ifndef AppSourceDir
   #define AppSourceDir "dist\EventTechBarcodeManager"
@@ -9,7 +9,7 @@
 AppId={{A164D59B-5120-4F39-B2A2-9A1E2FDD7001}
 AppName={#AppName}
 AppVersion={#AppVersion}
-AppPublisher=EventTech
+AppPublisher=LWRS/LWG
 DefaultDirName={autopf}\EventTechBarcodeManager
 DefaultGroupName={#AppName}
 DisableProgramGroupPage=yes

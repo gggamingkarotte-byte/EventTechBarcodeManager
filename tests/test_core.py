@@ -9,6 +9,7 @@ import json
 import sqlite3
 import re
 import ssl
+import zipfile
 import urllib.error
 import urllib.request
 from io import BytesIO
@@ -19,6 +20,8 @@ from modules.inventory import create_article, duplicate_article, update_article
 from modules.barcode import validate_ean13, generate_unique_code, render_barcode_png, create_label_pdf
 from modules.scanner import ScannerReader
 from modules.dmx import create_mode, set_channel
+from modules.dmx_import import parse_dmx_import_file, parse_dmx_text
+from modules.dmx_lookup import search_dmx_profiles, search_fixture_catalogs
 from modules.events import (
     ReservationConflictError,
     delete_event,
@@ -194,9 +197,12 @@ class CoreTests(unittest.TestCase):
             window = MainWindow()
         try:
             settings_tabs = window.pages.widget(8).findChild(QTabWidget)
-            self.assertIn(
-                "Software-Update",
-                [settings_tabs.tabText(index) for index in range(settings_tabs.count())],
+            tab_names = [settings_tabs.tabText(index) for index in range(settings_tabs.count())]
+            self.assertIn("Software-Update", tab_names)
+            self.assertIn("DMX-Websuche", tab_names)
+            self.assertEqual(
+                window.dmx_brave_api_key.placeholderText(),
+                "Brave Search API-Key",
             )
             window.refresh_barcode_library()
             library_selection = window.barcode_library_table.selectionModel()
@@ -352,6 +358,10 @@ class CoreTests(unittest.TestCase):
         article_dialog = ArticleDialog(self.db)
         article_dialog.name.setText("Moving Head")
         dmx_dialog = DmxModesDialog([], article_dialog)
+        self.assertEqual(
+            dmx_dialog._catalog_search_button.text(),
+            "Fixture-Kataloge ohne API-Key durchsuchen",
+        )
         with patch("main.QInputDialog.getText", return_value=("Basic", True)):
             with patch("main.QInputDialog.getInt", return_value=(3, True)):
                 dmx_dialog._add_mode()
@@ -854,6 +864,322 @@ class CoreTests(unittest.TestCase):
         with patch("modules.updater.urllib.request.urlopen", return_value=response):
             with self.assertRaisesRegex(ValueError, "SHA-256-Prüfung"):
                 download_update(candidate)
+
+    def test_dmx_import_detects_headers_and_channel_functions(self):
+        modes = parse_dmx_text(
+            "Kanal;Funktion;Min;Max;Beschreibung\n"
+            "1;Dimmer;0;255;Helligkeit\n"
+            "2;Rot;0;255;Rot-Anteil",
+            "Standard",
+        )
+
+        self.assertEqual(modes[0]["name"], "Standard")
+        self.assertEqual(modes[0]["channel_count"], 2)
+        self.assertEqual(
+            [channel["function_name"] for channel in modes[0]["channels"]],
+            ["Dimmer", "Rot"],
+        )
+        self.assertEqual(modes[0]["channels"][1]["description"], "Rot-Anteil")
+
+    def test_dmx_import_preserves_multiple_functions_on_a_shared_channel(self):
+        modes = parse_dmx_text(
+            "Kanal,Funktion,Min,Max\n"
+            "1,Dimmer,0,127\n"
+            "1,Strobe,128,255\n",
+        )
+
+        self.assertEqual(modes[0]["channels"][0]["function_name"], "Dimmer / Strobe")
+        self.assertEqual(
+            (modes[0]["channels"][0]["value_min"], modes[0]["channels"][0]["value_max"]),
+            (0, 255),
+        )
+
+    def test_dmx_import_reads_csv_and_all_xlsx_sheets(self):
+        csv_path = Path(self.tempdir.name) / "fixture.csv"
+        csv_path.write_text(
+            "Channel,Function\n1,Dimmer\n2,Pan\n",
+            encoding="utf-8",
+        )
+        csv_modes = parse_dmx_import_file(csv_path)
+        self.assertEqual([item["function_name"] for item in csv_modes[0]["channels"]], ["Dimmer", "Pan"])
+
+        from openpyxl import Workbook
+
+        workbook = Workbook()
+        first = workbook.active
+        first.title = "Mode 8ch"
+        first.append(["Channel", "Function"])
+        first.append([1, "Dimmer"])
+        second = workbook.create_sheet("Mode 16ch")
+        second.append(["Channel", "Function"])
+        second.append([1, "Pan"])
+        second.append([2, "Tilt"])
+        xlsx_path = Path(self.tempdir.name) / "fixture.xlsx"
+        workbook.save(xlsx_path)
+
+        xlsx_modes = parse_dmx_import_file(xlsx_path)
+
+        self.assertEqual([mode["name"] for mode in xlsx_modes], ["Mode 8ch", "Mode 16ch"])
+        self.assertEqual([len(mode["channels"]) for mode in xlsx_modes], [1, 2])
+
+    def test_dmx_import_extracts_channel_rows_from_pdf(self):
+        from reportlab.pdfgen import canvas
+
+        pdf_path = Path(self.tempdir.name) / "fixture.pdf"
+        document = canvas.Canvas(str(pdf_path))
+        document.drawString(40, 800, "Channel        Function")
+        document.drawString(40, 780, "1                 Dimmer")
+        document.drawString(40, 760, "2                 Pan")
+        document.save()
+
+        modes = parse_dmx_import_file(pdf_path)
+
+        self.assertEqual([channel["function_name"] for channel in modes[0]["channels"]], ["Dimmer", "Pan"])
+
+    def test_dmx_import_reads_gdtf_modes_and_offsets(self):
+        xml = b"""<?xml version="1.0" encoding="UTF-8"?>
+        <GDTF DataVersion="1.2">
+          <FixtureType Name="Test Fixture">
+            <DMXModes>
+              <DMXMode Name="Standard">
+                <DMXChannels>
+                  <DMXChannel Offset="1,2" DMXBreak="1">
+                    <DMXLogicalChannel Attribute="Dimmer">
+                      <DMXFunctions><DMXFunction Name="Open"/></DMXFunctions>
+                    </DMXLogicalChannel>
+                  </DMXChannel>
+                  <DMXChannel Offset="3" DMXBreak="1">
+                    <DMXLogicalChannel Attribute="Pan"/>
+                  </DMXChannel>
+                  <DMXChannel Offset="1" DMXBreak="2">
+                    <DMXLogicalChannel Attribute="Strobe"/>
+                  </DMXChannel>
+                </DMXChannels>
+              </DMXMode>
+            </DMXModes>
+          </FixtureType>
+        </GDTF>"""
+        gdtf_path = Path(self.tempdir.name) / "test.gdtf"
+        with zipfile.ZipFile(gdtf_path, "w") as archive:
+            archive.writestr("description.xml", xml)
+
+        modes = parse_dmx_import_file(gdtf_path)
+
+        self.assertEqual(modes[0]["name"], "Test Fixture – Standard")
+        self.assertEqual(modes[0]["channel_count"], 3)
+        self.assertEqual(modes[0]["channels"][0]["function_name"], "Open")
+        self.assertIn("Fein", modes[0]["channels"][1]["function_name"])
+        self.assertEqual(modes[1]["name"], "Test Fixture – Standard (Break 2)")
+        self.assertEqual(modes[1]["channels"][0]["function_name"], "Strobe")
+
+    def test_dmx_import_reads_qlcplus_fixture_profiles_from_versions_4_and_5(self):
+        xml_template = """<?xml version="1.0" encoding="UTF-8"?>
+        <!DOCTYPE FixtureDefinition>
+        <FixtureDefinition xmlns="http://www.qlcplus.org/FixtureDefinition">
+          <Creator><Name>Q Light Controller Plus</Name><Version>{version}</Version></Creator>
+          <Manufacturer>Acme</Manufacturer>
+          <Model>Test Spot</Model>
+          <Channel Name="Pan"><Group Byte="0">Position</Group></Channel>
+          <Channel Name="Colour Wheel">
+            <Group Byte="0">Colour</Group>
+            <Capability Min="0" Max="127">Red</Capability>
+            <Capability Min="128" Max="255">Blue</Capability>
+          </Channel>
+          <Channel Name="Tilt"><Group Byte="0">Position</Group></Channel>
+          <Mode Name="Standard 2 Channels">
+            <Channel Number="0">Pan</Channel>
+            <Channel Number="1">Colour Wheel</Channel>
+          </Mode>
+          <Mode Name="Extended 3 Channels">
+            <Channel Number="0">Pan</Channel>
+            <Channel Number="1">Colour Wheel</Channel>
+            <Channel Number="2">Tilt</Channel>
+          </Mode>
+        </FixtureDefinition>"""
+
+        for version in ("4.12.5", "5.0.0"):
+            qxf_path = Path(self.tempdir.name) / f"fixture-{version}.qxf"
+            qxf_path.write_text(xml_template.format(version=version), encoding="utf-8")
+
+            modes = parse_dmx_import_file(qxf_path)
+
+            self.assertEqual(
+                [mode["name"] for mode in modes],
+                [
+                    "Acme Test Spot – Standard 2 Channels",
+                    "Acme Test Spot – Extended 3 Channels",
+                ],
+            )
+            self.assertEqual(modes[0]["channel_count"], 2)
+            self.assertEqual(
+                [channel["channel_number"] for channel in modes[0]["channels"]],
+                [1, 2],
+            )
+            self.assertIn("Gruppe: Colour", modes[0]["channels"][1]["description"])
+            self.assertIn("0-127: Red", modes[0]["channels"][1]["description"])
+            self.assertEqual(modes[1]["channel_count"], 3)
+
+    def test_dmx_brave_search_returns_only_https_results(self):
+        response_body = json.dumps({
+            "web": {
+                "results": [
+                    {
+                        "title": "Official manual",
+                        "url": "https://maker.example/dmx.pdf",
+                        "description": "Fixture DMX modes and channel list.",
+                    },
+                    {
+                        "title": "Unsafe link",
+                        "url": "http://example.test/",
+                        "description": "This link must be filtered.",
+                    },
+                ],
+            },
+        }).encode()
+        response = MagicMock()
+        response.geturl.return_value = "https://api.search.brave.com/res/v1/web/search"
+        response.read.return_value = response_body
+        response.__enter__.return_value = response
+
+        with patch("modules.dmx_lookup._open_search_request", return_value=response) as open_request:
+            results = search_dmx_profiles("Fixture DMX", "secret")
+
+        self.assertEqual(len(results), 1)
+        self.assertEqual(results[0]["title"], "Official manual")
+        self.assertIn("DMX modes", results[0]["snippet"])
+        request = open_request.call_args.args[0]
+        self.assertEqual(request.get_header("X-subscription-token"), "secret")
+        self.assertNotIn("secret", request.full_url)
+        self.assertIn("q=Fixture+DMX", request.full_url)
+        self.assertIsNone(request.data)
+
+    def test_dmx_brave_search_reports_http_error_without_exposing_api_key(self):
+        error = urllib.error.HTTPError(
+            "https://api.search.brave.com/res/v1/web/search",
+            429,
+            "Too Many Requests",
+            {},
+            BytesIO(json.dumps({
+                "error": {
+                    "code": "QUOTA_LIMITED",
+                    "detail": "The key private-api-key exceeded its plan quota.",
+                },
+            }).encode()),
+        )
+
+        try:
+            with patch("modules.dmx_lookup._open_search_request", side_effect=error):
+                with self.assertRaisesRegex(ValueError, "HTTP 429") as raised:
+                    search_dmx_profiles("Fixture DMX", "private-api-key")
+        finally:
+            error.close()
+
+        self.assertNotIn("private-api-key", str(raised.exception))
+        self.assertIn("QUOTA_LIMITED", str(raised.exception))
+        self.assertIn("exceeded its plan quota", str(raised.exception))
+
+    def test_dmx_brave_search_rejects_redirects(self):
+        from modules.dmx_lookup import _RejectRedirectHandler
+
+        with self.assertRaisesRegex(ValueError, "unerwartete Adresse"):
+            _RejectRedirectHandler().redirect_request(
+                None, None, 302, "Found", {}, "https://attacker.example/"
+            )
+
+    def test_open_fixture_library_search_uses_cached_profiles_and_lists_modes(self):
+        from modules.dmx_lookup import _search_open_fixture_library
+
+        data_dir = Path(self.tempdir.name)
+        cache_dir = data_dir / "FixtureCatalogs"
+        cache_dir.mkdir()
+        profile = {
+            "name": "MAC Aura",
+            "modes": [
+                {"name": "Standard", "channels": ["Dimmer", "Pan", None, "Tilt"]},
+            ],
+        }
+        archive_path = cache_dir / "open-fixture-library.zip"
+        with zipfile.ZipFile(archive_path, "w") as archive:
+            archive.writestr("martin/mac-aura.json", json.dumps(profile))
+
+        with patch("modules.dmx_lookup.DATA_DIR", data_dir):
+            results, warnings = _search_open_fixture_library("Martin MAC Aura")
+
+        self.assertEqual(warnings, [])
+        self.assertEqual(len(results), 1)
+        self.assertIn("Martin MAC Aura (Standard)", results[0]["title"])
+        self.assertIn("3 Kanäle: Dimmer, Pan, Tilt", results[0]["snippet"])
+        self.assertEqual(
+            results[0]["link"],
+            "https://open-fixture-library.org/martin/mac-aura",
+        )
+
+    def test_fixture_id_search_returns_catalog_channel_names(self):
+        from modules.dmx_lookup import _search_fixture_id
+
+        with patch(
+            "modules.dmx_lookup._catalog_get_json",
+            side_effect=[
+                {"fixtures": []},
+                {
+                    "fixtures": [{
+                        "name": "MAC Aura",
+                        "manufacturer": "Martin",
+                        "mode": "Standard",
+                        "channels": ["Dimmer", "Pan", "Tilt"],
+                    }],
+                },
+            ],
+        ) as request:
+            results = _search_fixture_id("Martin MAC Aura")
+
+        self.assertEqual(len(results), 1)
+        self.assertIn("Martin MAC Aura (Standard)", results[0]["title"])
+        self.assertIn("3 Kanäle: Dimmer, Pan, Tilt", results[0]["snippet"])
+        self.assertEqual(request.call_count, 2)
+        self.assertIn("fixtureName=MAC+Aura", request.call_args.args[0])
+
+    def test_dmxis_search_reads_public_modes_and_channel_names(self):
+        from modules.dmx_lookup import _search_dmxis
+
+        with patch(
+            "modules.dmx_lookup._catalog_rpc",
+            side_effect=[
+                [{"FixtureID": "2212", "Manufacturer": "Martin", "Fixture": "MAC Aura"}],
+                [{"FixtureModeID": "3852", "Name": "Standard"}],
+                [{"Chan": "1", "Name": "Dimmer"}, {"Chan": "2", "Name": "Pan"}],
+            ],
+        ) as rpc:
+            results, warnings = _search_dmxis("Martin MAC Aura")
+
+        self.assertEqual(warnings, [])
+        self.assertEqual(len(results), 1)
+        self.assertIn("Martin MAC Aura (Standard)", results[0]["title"])
+        self.assertIn("2 Kanäle: Dimmer, Pan", results[0]["snippet"])
+        self.assertEqual(
+            [call.args[0] for call in rpc.call_args_list],
+            ["get_publicfixtures_revb", "get_fixturemodes", "get_channels"],
+        )
+
+    def test_fixture_catalog_search_reports_unavailable_sources_and_official_links(self):
+        with (
+            patch(
+                "modules.dmx_lookup._search_open_fixture_library",
+                side_effect=urllib.error.URLError("offline"),
+            ),
+            patch(
+                "modules.dmx_lookup._search_fixture_id",
+                return_value=[{"title": "Fixture.ID profile", "link": "https://fixture.id/", "snippet": "1 channel"}],
+            ),
+            patch("modules.dmx_lookup._search_dmxis", return_value=([], [])),
+        ):
+            results, warnings = search_fixture_catalogs("Martin MAC Aura")
+
+        links = {item["link"] for item in results}
+        self.assertTrue(any("Open Fixture Library:" in warning for warning in warnings))
+        self.assertIn("https://fixture.id/", links)
+        self.assertIn("https://avofixturefinder.com/", links)
+        self.assertIn("https://fixturefinder.chamsys.co.uk/", links)
 
     def test_event_dialog_loads_article_assignments_and_issue_return_values(self):
         os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
