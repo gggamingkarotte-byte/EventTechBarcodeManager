@@ -566,11 +566,12 @@
         <button class="icon-button" type="button" data-close="scanner-dialog" aria-label="Schließen">×</button>
       </div>
       <div class="camera-frame"><video id="scanner-video" muted playsinline></video><span class="scan-frame" aria-hidden="true"></span><p id="scanner-message">Kamera wird vorbereitet …</p></div>
+      <button class="button button-quiet" id="scanner-retry-button" type="button" hidden>Erneut versuchen</button>
       <div class="manual-scan">
         <label for="manual-barcode">Oder Barcode manuell / mit USB-Scanner eingeben</label>
         <form id="manual-scan-form"><input id="manual-barcode" autocomplete="off" placeholder="Barcode scannen oder eingeben"><button class="button button-primary" type="submit">Suchen</button></form>
       </div>
-      <p class="scanner-footnote">Die Kamera funktioniert nur über HTTPS und benötigt deine Freigabe. Bilder werden nicht gespeichert oder übertragen.</p>
+      <p class="scanner-footnote">Die Kamera funktioniert nur über HTTPS und benötigt deine Freigabe. Bei einem Fehler prüfe die Website-Berechtigung und wähle „Erneut versuchen“. Bilder werden nicht gespeichert oder übertragen.</p>
     </div>
   </dialog>
 

@@ -35,7 +35,10 @@ from modules.ipad_scanner import IpadScannerServer, local_ipv4_addresses
 from modules.cloud_sync import (
     SupabaseSyncClient, apply_cloud_snapshot, local_snapshot, plan_sync,
 )
-from modules.secret_store import protect_secret, secret_store_name, unprotect_secret
+from modules.secret_store import (
+    forget_secret, protect_secret, replace_secret, secret_store_name, unprotect_secret,
+)
+from modules.supabase_account import SupabaseAccountClient
 from modules.supabase_config_file import (
     decrypt_supabase_config,
     encrypt_supabase_config,
@@ -59,7 +62,13 @@ class CloudSyncWorker(QThread):
     completed = Signal(object)
     failed = Signal(str)
 
-    def __init__(self, client: SupabaseSyncClient, action: str, changes=None, parent=None):
+    def __init__(
+        self,
+        client: SupabaseSyncClient | SupabaseAccountClient,
+        action: str,
+        changes=None,
+        parent=None,
+    ):
         super().__init__(parent)
         self.client = client
         self.action = action
@@ -77,6 +86,38 @@ class CloudSyncWorker(QThread):
             self.completed.emit({"records": self.client.pull(), "conflicts": []})
         except Exception as exc:
             self.failed.emit(str(exc))
+
+
+class SupabaseAccountWorker(QThread):
+    completed = Signal(str, object, object)
+    failed = Signal(str, str, object)
+
+    def __init__(self, client: SupabaseAccountClient, action: str, arguments=None, parent=None):
+        super().__init__(parent)
+        self.client = client
+        self.action = action
+        self.arguments = arguments or {}
+
+    def run(self):
+        try:
+            if self.action == "signup":
+                result = self.client.sign_up(**self.arguments)
+            elif self.action == "login":
+                result = self.client.sign_in(**self.arguments)
+            elif self.action == "logout":
+                result = self.client.sign_out()
+            elif self.action == "change_password":
+                result = self.client.change_password(**self.arguments)
+            elif self.action == "pending_users":
+                result = self.client.list_pending_users()
+            elif self.action == "approve_user":
+                self.client.set_user_approval(**self.arguments)
+                result = self.client.list_pending_users()
+            else:
+                raise ValueError(f"Unbekannte Kontoaktion: {self.action}")
+            self.completed.emit(self.action, result, self.client.session_payload())
+        except Exception as exc:
+            self.failed.emit(self.action, str(exc), self.client.session_payload())
 
 
 class SyncConflictDialog(QDialog):
@@ -1312,6 +1353,7 @@ class MainWindow(QMainWindow):
         self._sync_snapshot = None
         self._sync_client = None
         self._sync_automatic = False
+        self._account_worker = None
         self.ipad_server = None
         self.scan_bridge = ScanBridge(self)
         self.scan_bridge.barcode_received.connect(self.process_ipad_scan)
@@ -3025,6 +3067,58 @@ class MainWindow(QMainWindow):
         ipad_layout.addStretch()
         tabs.addTab(ipad_tab, "iPad / Android")
 
+        account_tab = QWidget()
+        account_layout = QVBoxLayout(account_tab)
+        account_layout.addWidget(QLabel(
+            "Die Desktop-App bleibt lokal und offline nutzbar. Für Cloud-Synchronisierung ist ein "
+            "freigegebenes Supabase-Konto erforderlich. Nach der Registrierung muss die E-Mail bestätigt "
+            "und das Konto von einem Admin freigegeben werden."
+        ))
+        account_form = QFormLayout()
+        self.account_email = QLineEdit(self.read_setting("supabase_account_email"))
+        self.account_email.setPlaceholderText("name@example.com")
+        self.account_password = QLineEdit()
+        self.account_password.setEchoMode(QLineEdit.Password)
+        self.account_password.setPlaceholderText("Mindestens 12 Zeichen")
+        account_form.addRow("E-Mail", self.account_email)
+        account_form.addRow("Passwort", self.account_password)
+        account_layout.addLayout(account_form)
+        account_buttons = QHBoxLayout()
+        self.account_signup_button = QPushButton("Konto erstellen")
+        self.account_signup_button.clicked.connect(self.create_supabase_account)
+        self.account_login_button = QPushButton("Anmelden")
+        self.account_login_button.clicked.connect(self.login_supabase_account)
+        self.account_logout_button = QPushButton("Abmelden")
+        self.account_logout_button.clicked.connect(self.logout_supabase_account)
+        self.account_password_button = QPushButton("Passwort ändern")
+        self.account_password_button.clicked.connect(self.change_supabase_password)
+        account_buttons.addWidget(self.account_signup_button)
+        account_buttons.addWidget(self.account_login_button)
+        account_buttons.addWidget(self.account_logout_button)
+        account_buttons.addWidget(self.account_password_button)
+        account_layout.addLayout(account_buttons)
+        self.account_status = QLabel()
+        self.account_status.setWordWrap(True)
+        account_layout.addWidget(self.account_status)
+
+        self.pending_users_heading = QLabel("Offene Freigabeanfragen")
+        self.pending_users_refresh = QPushButton("Anfragen laden")
+        self.pending_users_refresh.clicked.connect(self.refresh_pending_users)
+        pending_toolbar = QHBoxLayout()
+        pending_toolbar.addWidget(self.pending_users_heading)
+        pending_toolbar.addStretch()
+        pending_toolbar.addWidget(self.pending_users_refresh)
+        account_layout.addLayout(pending_toolbar)
+        self.pending_users_table = QTableWidget(0, 4)
+        self.pending_users_table.setHorizontalHeaderLabels(
+            ["E-Mail", "Registriert", "Freigeben", "Ablehnen"]
+        )
+        self.pending_users_table.horizontalHeader().setStretchLastSection(True)
+        account_layout.addWidget(self.pending_users_table)
+        self._set_admin_account_controls(False)
+        account_layout.addStretch()
+        tabs.addTab(account_tab, "Supabase-Konto")
+
         cloud_tab = QWidget()
         cloud_layout = QVBoxLayout(cloud_tab)
         cloud_form = QFormLayout()
@@ -3034,7 +3128,7 @@ class MainWindow(QMainWindow):
         self.cloud_public_key.setPlaceholderText("Supabase Publishable-/anon-Key")
         self.cloud_shared_key = QLineEdit()
         self.cloud_shared_key.setEchoMode(QLineEdit.Password)
-        self.cloud_shared_key.setPlaceholderText("Gemeinsamer Organisationsschlüssel")
+        self.cloud_shared_key.setPlaceholderText("Legacy-Schlüssel für ältere App-Versionen")
         protected_key = self.read_setting("cloud_shared_key_dpapi")
         if protected_key:
             try:
@@ -3043,7 +3137,7 @@ class MainWindow(QMainWindow):
                 self.cloud_shared_key.setPlaceholderText("Gespeicherter Schlüssel kann nicht entschlüsselt werden")
         cloud_form.addRow("Supabase-Projekt-URL", self.cloud_project_url)
         cloud_form.addRow("Öffentlicher Projekt-Key", self.cloud_public_key)
-        cloud_form.addRow("Organisationsschlüssel", self.cloud_shared_key)
+        cloud_form.addRow("Legacy-Organisationsschlüssel", self.cloud_shared_key)
         cloud_layout.addLayout(cloud_form)
 
         key_buttons = QHBoxLayout()
@@ -3074,11 +3168,12 @@ class MainWindow(QMainWindow):
         self.cloud_sync_status.setWordWrap(True)
         cloud_layout.addWidget(self.cloud_sync_status)
         cloud_note = QLabel(
-            "Kein Benutzer-Login: alle PCs verwenden denselben Schlüssel. Der Schlüssel wird auf diesem PC "
-            f"mit {secret_store_name()} geschützt. Änderungen werden bei aktiver Cloud-Verbindung automatisch "
-            "synchronisiert; ohne Internet bleiben sie lokal und werden später abgeglichen. Bei gleichzeitigen "
+            "Cloud-Synchronisierung erfolgt mit einem freigegebenen Supabase-Konto aus dem Tab "
+            "„Supabase-Konto“. Lokale Änderungen bleiben ohne Internet auf diesem PC und werden später "
+            "abgeglichen. Ein vorhandener Organisationsschlüssel wird nur für ältere App-Versionen "
+            f"aufbewahrt und auf diesem PC mit {secret_store_name()} geschützt. Bei gleichzeitigen "
             "Änderungen fragt die App, welche Version gelten soll. Fotos und lokale Dokumentdateien werden "
-            "nicht in die Cloud kopiert. Exportdateien enthalten den Organisationsschlüssel nur "
+            "nicht in die Cloud kopiert. Exportdateien enthalten den Legacy-Schlüssel nur "
             "passwortverschlüsselt; verwende ein starkes Dateipasswort."
         )
         cloud_note.setWordWrap(True)
@@ -3099,6 +3194,7 @@ class MainWindow(QMainWindow):
 
         layout.addWidget(tabs)
         layout.addStretch()
+        self._refresh_account_status_from_storage()
         return page
 
     def read_setting(self, key: str) -> str:
@@ -3167,24 +3263,390 @@ class MainWindow(QMainWindow):
         import secrets
         self.cloud_shared_key.setText(secrets.token_urlsafe(36))
         self.cloud_sync_status.setText(
-            "Neuer Schlüssel erstellt. Kopiere ihn in die Supabase-Function-Secrets und speichere ihn anschließend hier."
+            "Legacy-Schlüssel erstellt. Er wird nur von älteren App-Versionen verwendet; "
+            "aktuelle Cloud-Synchronisierung benötigt ein freigegebenes Supabase-Konto."
+        )
+
+    def _read_saved_account_payload(self):
+        protected = self.read_setting("supabase_account_session_protected")
+        if not protected:
+            return None
+        try:
+            payload = json.loads(unprotect_secret(protected))
+        except Exception as exc:
+            raise RuntimeError(f"Gespeicherte Anmeldung kann nicht gelesen werden: {exc}") from exc
+        if not isinstance(payload, dict) or not isinstance(payload.get("session"), dict):
+            raise RuntimeError("Die gespeicherte Supabase-Anmeldung ist ungültig.")
+        return payload
+
+    def _save_account_payload(self, payload: dict):
+        session = payload.get("session")
+        if not isinstance(session, dict):
+            raise ValueError("Für dieses Konto wurde keine gültige Sitzung zurückgegeben.")
+        stored = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+        protected_key = "supabase_account_session_protected"
+        previous = self.read_setting(protected_key)
+        protected = replace_secret(stored, previous) if previous else protect_secret(stored)
+        self.db.execute(
+            "INSERT INTO settings(key,value) VALUES(?,?) "
+            "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            (protected_key, protected),
+        )
+        user = payload.get("user") or {}
+        email = str(user.get("email") or self.account_email.text().strip())
+        if email:
+            self.db.execute(
+                "INSERT INTO settings(key,value) VALUES('supabase_account_email',?) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                (email,),
+            )
+            self.account_email.setText(email)
+        profile = payload.get("profile") or {}
+        role = "Administrator" if profile.get("role") == "admin" else "Benutzer"
+        self.account_status.setText(
+            f"Angemeldet als {email or 'Supabase-Konto'} ({role}). "
+            "Cloud-Synchronisierung ist verfügbar."
+        )
+        self.account_signup_button.setEnabled(False)
+        self.account_login_button.setEnabled(False)
+        self.account_logout_button.setEnabled(True)
+        self.account_password_button.setEnabled(True)
+        self._set_admin_account_controls(profile.get("role") == "admin")
+
+    def _clear_saved_account_session(self):
+        protected_key = "supabase_account_session_protected"
+        protected = self.read_setting(protected_key)
+        self.db.execute("DELETE FROM settings WHERE key=?", (protected_key,))
+        try:
+            if protected:
+                forget_secret(protected)
+        except Exception as exc:
+            raise RuntimeError(
+                "Die lokale Sitzung wurde entfernt, aber der Schlüsselbund-Eintrag konnte nicht "
+                f"bereinigt werden: {exc}"
+            ) from exc
+        finally:
+            self.pending_users_table.setRowCount(0)
+            self.account_status.setText(
+                "Abgemeldet. Die lokale Desktop-App bleibt offline nutzbar."
+            )
+            self.account_logout_button.setEnabled(False)
+            self.account_password_button.setEnabled(False)
+            self.account_signup_button.setEnabled(True)
+            self.account_login_button.setEnabled(True)
+            self._set_admin_account_controls(False)
+
+    def _refresh_account_status_from_storage(self):
+        has_session = bool(self.read_setting("supabase_account_session_protected"))
+        self.account_signup_button.setEnabled(not has_session)
+        self.account_login_button.setEnabled(not has_session)
+        self.account_logout_button.setEnabled(False)
+        self.account_password_button.setEnabled(False)
+        self._set_admin_account_controls(False)
+        try:
+            payload = self._read_saved_account_payload()
+        except Exception as exc:
+            self.account_status.setText(
+                f"Gespeicherte Anmeldung ist nicht verfügbar: {exc}"
+            )
+            self.account_login_button.setEnabled(True)
+            return
+        if not payload:
+            self.account_status.setText(
+                "Nicht angemeldet. Die lokale Desktop-App funktioniert weiterhin offline."
+            )
+            return
+        user = payload.get("user") or {}
+        profile = payload.get("profile") or {}
+        email = str(user.get("email") or self.account_email.text().strip())
+        if email:
+            self.account_email.setText(email)
+        role = "Administrator" if profile.get("role") == "admin" else "Benutzer"
+        self.account_status.setText(
+            f"Gespeicherte Anmeldung für {email or 'Supabase-Konto'} ({role}). "
+            "Der Freigabestatus wird vor jeder Cloud-Synchronisierung geprüft."
+        )
+        self.account_logout_button.setEnabled(True)
+        self.account_password_button.setEnabled(True)
+        self._set_admin_account_controls(profile.get("role") == "admin")
+
+    def _set_admin_account_controls(self, is_admin: bool):
+        self._account_is_admin = is_admin
+        for widget in (
+            self.pending_users_heading,
+            self.pending_users_refresh,
+            self.pending_users_table,
+        ):
+            widget.setVisible(is_admin)
+        if not is_admin:
+            self.pending_users_table.setRowCount(0)
+
+    def _make_account_client(self, include_saved_session: bool = False):
+        if not self.save_cloud_settings(show_confirmation=False):
+            raise ValueError(self.cloud_sync_status.text())
+        saved = self._read_saved_account_payload() if include_saved_session else None
+        session = saved.get("session") if saved else None
+        client = SupabaseAccountClient(
+            self.cloud_project_url.text().strip(),
+            self.cloud_public_key.text().strip(),
+            session=session,
+        )
+        if saved:
+            client.user = saved.get("user")
+            client.profile = saved.get("profile")
+        return client
+
+    def _start_account_worker(
+        self,
+        action: str,
+        arguments: dict | None = None,
+        include_saved_session: bool = False,
+    ):
+        if self._account_worker and self._account_worker.isRunning():
+            return
+        try:
+            client = self._make_account_client(include_saved_session)
+        except Exception as exc:
+            self.account_status.setText(str(exc))
+            QMessageBox.warning(self, "Supabase-Konto", str(exc))
+            return
+        self._account_worker = SupabaseAccountWorker(client, action, arguments, self)
+        self._account_worker.completed.connect(self._account_worker_completed)
+        self._account_worker.failed.connect(self._account_worker_failed)
+        self._set_account_busy(True)
+        self.account_status.setText("Supabase-Konto wird geprüft …")
+        self._account_worker.start()
+
+    def _set_account_busy(self, busy: bool):
+        has_session = bool(self.read_setting("supabase_account_session_protected"))
+        try:
+            session_is_readable = bool(self._read_saved_account_payload())
+        except Exception:
+            session_is_readable = False
+        self.account_signup_button.setEnabled(not busy and not has_session)
+        self.account_login_button.setEnabled(
+            not busy and (not has_session or not session_is_readable)
+        )
+        self.account_logout_button.setEnabled(
+            not busy and session_is_readable
+        )
+        self.account_password_button.setEnabled(
+            not busy and session_is_readable
+        )
+        self.pending_users_refresh.setEnabled(not busy and self._account_is_admin)
+        self.account_email.setEnabled(not busy)
+        self.account_password.setEnabled(not busy)
+        self.pending_users_table.setEnabled(not busy)
+
+    def _account_worker_completed(self, action: str, result, payload: dict):
+        if self._account_worker and self._account_worker.isRunning():
+            QTimer.singleShot(
+                50,
+                lambda action=action, result=result, payload=payload:
+                    self._account_worker_completed(action, result, payload),
+            )
+            return
+        self._account_worker = None
+        self._set_account_busy(False)
+        self.account_password.clear()
+
+        if action in ("login", "change_password", "pending_users", "approve_user"):
+            try:
+                self._save_account_payload(payload)
+            except Exception as exc:
+                self.account_status.setText(
+                    f"Anmeldung wurde bestätigt, aber nicht sicher gespeichert: {exc}"
+                )
+                QMessageBox.critical(self, "Supabase-Konto", self.account_status.text())
+                return
+
+        if action == "signup":
+            email = self.account_email.text().strip()
+            self.db.execute(
+                "INSERT INTO settings(key,value) VALUES('supabase_account_email',?) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                (email,),
+            )
+            self.account_status.setText(
+                "Konto erstellt. Bestätige deine E-Mail; anschließend muss ein Admin das Konto freigeben."
+            )
+            QMessageBox.information(self, "Konto erstellt", self.account_status.text())
+        elif action == "login":
+            QMessageBox.information(
+                self, "Supabase-Konto", "Anmeldung und Adminfreigabe wurden bestätigt."
+            )
+            QTimer.singleShot(100, lambda: self.start_cloud_sync(automatic=True))
+        elif action == "logout":
+            try:
+                self._clear_saved_account_session()
+                self.account_status.setText(
+                    "Abgemeldet. Die lokale Desktop-App bleibt offline nutzbar."
+                )
+            except Exception as exc:
+                self.account_status.setText(f"Abmeldung lokal fehlgeschlagen: {exc}")
+                QMessageBox.critical(self, "Supabase-Konto", self.account_status.text())
+        elif action == "change_password":
+            QMessageBox.information(self, "Passwort geändert", "Das Passwort wurde aktualisiert.")
+        elif action in ("pending_users", "approve_user"):
+            self._show_pending_users(result)
+            if action == "approve_user":
+                QMessageBox.information(
+                    self, "Konto freigegeben", "Die Freigabe wurde gespeichert."
+                )
+
+    def _account_worker_failed(self, action: str, message: str, payload: dict):
+        if self._account_worker and self._account_worker.isRunning():
+            QTimer.singleShot(
+                50,
+                lambda action=action, message=message, payload=payload:
+                    self._account_worker_failed(action, message, payload),
+            )
+            return
+        self._account_worker = None
+        self._set_account_busy(False)
+        self.account_password.clear()
+        if action == "logout":
+            try:
+                self._clear_saved_account_session()
+            except Exception as exc:
+                message = f"{message}; lokale Sitzung konnte nicht vollständig entfernt werden: {exc}"
+        elif action in ("pending_users", "approve_user", "change_password"):
+            if payload.get("session"):
+                try:
+                    self._save_account_payload(payload)
+                except Exception as exc:
+                    message = f"{message}; erneuerte Sitzung konnte nicht gespeichert werden: {exc}"
+            else:
+                try:
+                    self._clear_saved_account_session()
+                except Exception as exc:
+                    message = f"{message}; gespeicherte Sitzung konnte nicht entfernt werden: {exc}"
+        self.account_status.setText(f"Kontoaktion fehlgeschlagen: {message}")
+        QMessageBox.warning(self, "Supabase-Konto", message)
+
+    def _show_pending_users(self, users: list[dict]):
+        self.pending_users_table.setRowCount(len(users))
+        for row, user in enumerate(users):
+            email = QTableWidgetItem(str(user.get("email") or ""))
+            created = QTableWidgetItem(str(user.get("created_at") or "").split("T", 1)[0])
+            self.pending_users_table.setItem(row, 0, email)
+            self.pending_users_table.setItem(row, 1, created)
+            user_id = str(user.get("user_id") or "")
+            approve = QPushButton("Freigeben")
+            approve.setEnabled(bool(user_id))
+            approve.clicked.connect(
+                lambda checked=False, uid=user_id: self._set_user_approval(uid, True)
+            )
+            deny = QPushButton("Ablehnen")
+            deny.setEnabled(bool(user_id))
+            deny.clicked.connect(
+                lambda checked=False, uid=user_id: self._set_user_approval(uid, False)
+            )
+            self.pending_users_table.setCellWidget(row, 2, approve)
+            self.pending_users_table.setCellWidget(row, 3, deny)
+        self.pending_users_table.resizeColumnsToContents()
+
+    def create_supabase_account(self):
+        self._start_account_worker(
+            "signup",
+            {
+                "email": self.account_email.text(),
+                "password": self.account_password.text(),
+            },
+        )
+
+    def login_supabase_account(self):
+        email = self.account_email.text().strip()
+        if not email or not self.account_password.text():
+            QMessageBox.warning(
+                self, "Anmelden", "Bitte gib E-Mail-Adresse und Passwort ein."
+            )
+            return
+        self.db.execute(
+            "INSERT INTO settings(key,value) VALUES('supabase_account_email',?) "
+            "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            (email,),
+        )
+        self._start_account_worker(
+            "login",
+            {"email": email, "password": self.account_password.text()},
+        )
+
+    def logout_supabase_account(self):
+        self._start_account_worker("logout", include_saved_session=True)
+
+    def change_supabase_password(self):
+        email = self.account_email.text().strip()
+        if not email:
+            QMessageBox.warning(self, "Passwort ändern", "Bitte gib zuerst deine Konto-E-Mail ein.")
+            return
+        current_password, accepted = QInputDialog.getText(
+            self, "Passwort ändern", "Aktuelles Passwort:", QLineEdit.Password
+        )
+        if not accepted:
+            return
+        new_password, accepted = QInputDialog.getText(
+            self,
+            "Passwort ändern",
+            "Neues Passwort (mindestens 12 Zeichen):",
+            QLineEdit.Password,
+        )
+        if not accepted:
+            return
+        confirmation, accepted = QInputDialog.getText(
+            self, "Passwort bestätigen", "Neues Passwort erneut eingeben:", QLineEdit.Password
+        )
+        if not accepted:
+            return
+        if new_password != confirmation:
+            QMessageBox.warning(self, "Passwort ändern", "Die neuen Passwörter stimmen nicht überein.")
+            return
+        self._start_account_worker(
+            "change_password",
+            {
+                "email": email,
+                "current_password": current_password,
+                "new_password": new_password,
+            },
+            include_saved_session=True,
+        )
+
+    def refresh_pending_users(self):
+        self._start_account_worker("pending_users", include_saved_session=True)
+
+    def _set_user_approval(self, user_id: str, approved: bool):
+        if not approved and QMessageBox.question(
+            self,
+            "Konto ablehnen",
+            "Diese Freigabeanfrage wirklich ablehnen?",
+            QMessageBox.Yes | QMessageBox.No,
+        ) != QMessageBox.Yes:
+            return
+        self._start_account_worker(
+            "approve_user",
+            {"user_id": user_id, "approved": approved},
+            include_saved_session=True,
         )
 
     def save_cloud_settings(self, show_confirmation: bool = True) -> bool:
         project_url = self.cloud_project_url.text().strip().rstrip("/")
         public_key = self.cloud_public_key.text().strip()
         shared_key = self.cloud_shared_key.text()
-        if not project_url.startswith("https://") or not public_key or len(shared_key) < 32:
+        if not project_url.startswith("https://") or not public_key:
             message = (
-                "Bitte HTTPS-Projekt-URL, öffentlichen Supabase-Key und einen Organisationsschlüssel "
-                "mit mindestens 32 Zeichen eintragen."
+                "Bitte HTTPS-Projekt-URL und öffentlichen Supabase-Key eintragen."
             )
             self.cloud_sync_status.setText(message)
             if show_confirmation:
                 QMessageBox.warning(self, "Cloud-Einrichtung", message)
             return False
+        if shared_key and len(shared_key) < 32:
+            message = "Ein Legacy-Organisationsschlüssel muss mindestens 32 Zeichen lang sein."
+            self.cloud_sync_status.setText(message)
+            if show_confirmation:
+                QMessageBox.warning(self, "Cloud-Einrichtung", message)
+            return False
         try:
-            protected = protect_secret(shared_key)
             self.db.execute(
                 "INSERT INTO settings(key,value) VALUES('supabase_url',?) "
                 "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
@@ -3195,20 +3657,31 @@ class MainWindow(QMainWindow):
                 "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
                 (public_key,),
             )
-            self.db.execute(
-                "INSERT INTO settings(key,value) VALUES('cloud_shared_key_dpapi',?) "
-                "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-                (protected,),
-            )
+            if shared_key:
+                previous = self.read_setting("cloud_shared_key_dpapi")
+                protected = (
+                    replace_secret(shared_key, previous)
+                    if previous else protect_secret(shared_key)
+                )
+                self.db.execute(
+                    "INSERT INTO settings(key,value) VALUES('cloud_shared_key_dpapi',?) "
+                    "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                    (protected,),
+                )
         except Exception as exc:
             message = f"Cloud-Einstellungen konnten nicht sicher gespeichert werden: {exc}"
             self.cloud_sync_status.setText(message)
             if show_confirmation:
                 QMessageBox.critical(self, "Cloud-Einrichtung", message)
             return False
-        self.cloud_sync_status.setText("Cloud-Einstellungen lokal und geschützt gespeichert.")
+        self.cloud_sync_status.setText(
+            "Supabase-Projektverbindung gespeichert. Für den Cloud-Sync bitte mit einem "
+            "freigegebenen Konto anmelden."
+        )
         if show_confirmation:
-            QMessageBox.information(self, "Cloud-Einrichtung", "Cloud-Einstellungen wurden gespeichert.")
+            QMessageBox.information(
+                self, "Cloud-Einrichtung", "Supabase-Projektverbindung wurde gespeichert."
+            )
         return True
 
     def export_cloud_settings_file(self):
@@ -3301,13 +3774,13 @@ class MainWindow(QMainWindow):
                 QMessageBox.warning(self, "Supabase-Einstellungen", self.cloud_sync_status.text())
                 return
             message = (
-                "Die importierten Einstellungen wurden gespeichert. Der Organisationsschlüssel "
+                "Die importierten Einstellungen wurden gespeichert. Der Legacy-Organisationsschlüssel "
                 f"liegt geschützt im {secret_store_name()}."
             )
         else:
             message = (
-                "Projekt-URL und öffentlicher Schlüssel wurden geladen. Trage den "
-                "Organisationsschlüssel ein und speichere anschließend die Cloud-Einstellungen."
+                "Projekt-URL und öffentlicher Schlüssel wurden geladen. Speichere die Verbindung und "
+                "melde dich anschließend unter Supabase-Konto an."
             )
             self.cloud_sync_status.setText(message)
         QMessageBox.information(self, "Supabase-Einstellungen", message)
@@ -3331,15 +3804,27 @@ class MainWindow(QMainWindow):
             if not automatic:
                 QMessageBox.information(
                     self, "Cloud-Synchronisierung",
-                    "Richte zuerst Supabase-URL, öffentlichen Key und Organisationsschlüssel ein.",
+                    "Richte zuerst Supabase-Projekt-URL und öffentlichen Key ein.",
                 )
             return
         try:
-            self._sync_client = SupabaseSyncClient(
+            saved_account = self._read_saved_account_payload()
+            if not saved_account or not saved_account.get("session"):
+                message = (
+                    "Melde dich zuerst unter Einstellungen → Supabase-Konto mit einem "
+                    "freigegebenen Konto an."
+                )
+                self.cloud_sync_status.setText(message)
+                if not automatic:
+                    QMessageBox.information(self, "Cloud-Synchronisierung", message)
+                return
+            self._sync_client = SupabaseAccountClient(
                 self.cloud_project_url.text().strip(),
                 self.cloud_public_key.text().strip(),
-                self.cloud_shared_key.text(),
+                saved_account["session"],
             )
+            self._sync_client.user = saved_account.get("user")
+            self._sync_client.profile = saved_account.get("profile")
             self._sync_snapshot = local_snapshot(self.db)
         except Exception as exc:
             self.cloud_sync_status.setText(f"Synchronisierung konnte nicht vorbereitet werden: {exc}")
@@ -3358,7 +3843,18 @@ class MainWindow(QMainWindow):
         action = self._sync_action
         self._sync_worker = None
         self._sync_action = None
+        self._sync_session_persist_warning = None
+        try:
+            self._persist_cloud_account_session()
+        except Exception as exc:
+            self._sync_session_persist_warning = str(exc)
         if action == "pull":
+            if self._sync_session_persist_warning:
+                self._finish_cloud_sync(
+                    "Die Cloud-Sitzung konnte nicht sicher erneuert werden.",
+                    error=True,
+                )
+                return
             self._handle_cloud_snapshot(result.get("records", []))
             return
         conflicts = result.get("conflicts", [])
@@ -3442,9 +3938,31 @@ class MainWindow(QMainWindow):
             return
         self._sync_worker = None
         self._sync_action = None
+        self._sync_session_persist_warning = None
+        try:
+            self._persist_cloud_account_session()
+        except Exception as exc:
+            self._sync_session_persist_warning = str(exc)
         self._finish_cloud_sync(message, error=True)
 
+    def _persist_cloud_account_session(self):
+        if not isinstance(self._sync_client, SupabaseAccountClient):
+            return
+        payload = self._sync_client.session_payload()
+        if payload.get("session"):
+            self._save_account_payload(payload)
+        else:
+            self._clear_saved_account_session()
+
     def _finish_cloud_sync(self, message: str, error: bool = False):
+        persistence_warning = getattr(self, "_sync_session_persist_warning", None)
+        if persistence_warning:
+            message = (
+                f"{message} Die erneuerte Sitzung konnte nicht sicher gespeichert werden: "
+                f"{persistence_warning}"
+            )
+            error = True
+        self._sync_session_persist_warning = None
         self._set_cloud_sync_busy(False)
         self.cloud_sync_status.setText(message)
         if error and not self._sync_automatic:
@@ -3540,6 +4058,13 @@ class MainWindow(QMainWindow):
             QMessageBox.information(
                 self, "Synchronisierung läuft",
                 "Bitte warte, bis die Cloud-Synchronisierung abgeschlossen ist, und schließe die App danach.",
+            )
+            event.ignore()
+            return
+        if self._account_worker and self._account_worker.isRunning():
+            QMessageBox.information(
+                self, "Kontoaktion läuft",
+                "Bitte warte, bis die Supabase-Kontoaktion abgeschlossen ist, und schließe die App danach.",
             )
             event.ignore()
             return

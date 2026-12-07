@@ -82818,6 +82818,7 @@ ${generated}` : generated;
       "scanner-dialog",
       "scanner-video",
       "scanner-message",
+      "scanner-retry-button",
       "manual-scan-form",
       "manual-barcode",
       "toast-region",
@@ -84275,7 +84276,7 @@ Trotzdem speichern?`)) return;
       elements["camera-device-select"].value = selected;
       showToast(`${cameras.length} Kamera${cameras.length === 1 ? "" : "s"} gefunden.`);
     } catch (error) {
-      showToast(`Kameraliste konnte nicht geladen werden: ${error.message}`, true);
+      showToast(`Kameraliste konnte nicht geladen werden: ${cameraErrorMessage(error)}`, true);
     } finally {
       temporaryStream?.getTracks().forEach((track) => track.stop());
     }
@@ -84979,51 +84980,86 @@ Trotzdem speichern?`)) return;
   function openScanner(purpose = "search") {
     scannerPurpose = purpose;
     elements["scanner-message"].textContent = "Kamera wird vorbereitet \u2026";
+    elements["scanner-retry-button"].hidden = true;
     elements["manual-barcode"].value = "";
     scanAccepted = false;
     elements["scanner-dialog"].showModal();
-    startScanner().catch((error) => {
-      elements["scanner-message"].textContent = error.message;
-    });
+    startScanner().catch(showScannerError);
   }
   async function startScanner() {
     if (!navigator.mediaDevices?.getUserMedia) {
-      throw new Error("Dein Browser stellt keinen Kamerazugriff bereit. Nutze einen USB-/Bluetooth-Scanner oder die manuelle Eingabe.");
+      throw new Error(
+        window.isSecureContext ? "Dein Browser stellt keinen Kamerazugriff bereit. Nutze einen USB-/Bluetooth-Scanner oder die manuelle Eingabe." : "Der Kamerazugriff ist nur \xFCber HTTPS m\xF6glich. \xD6ffne die Website \xFCber eine sichere Verbindung und erlaube den Kamerazugriff."
+      );
     }
-    elements["scanner-message"].textContent = "Barcode mittig in den Rahmen halten.";
+    elements["scanner-message"].textContent = "Kamera wird gestartet \u2026";
+    elements["scanner-retry-button"].hidden = true;
     const settings = readStorage("eventtech.web.settings.v1") || {};
     const deviceId = settings.cameraId || void 0;
+    cameraStream = await requestCameraStream(deviceId);
+    if (elements["scanner-dialog"].closed) {
+      stopScanner();
+      return;
+    }
+    const video = elements["scanner-video"];
+    video.muted = true;
+    video.playsInline = true;
+    video.srcObject = cameraStream;
+    await video.play();
+    if (elements["scanner-dialog"].closed) {
+      stopScanner();
+      return;
+    }
     if (typeof window.BarcodeDetector === "function" && typeof window.BarcodeDetector.getSupportedFormats === "function") {
-      const supported = await window.BarcodeDetector.getSupportedFormats();
-      const preferred = ["ean_13", "ean_8", "code_128", "upc_a", "upc_e", "qr_code"];
-      const formats = preferred.filter((format) => supported.includes(format));
-      if (formats.length) {
-        cameraDetector = new window.BarcodeDetector({ formats });
-        cameraStream = await navigator.mediaDevices.getUserMedia({
-          audio: false,
-          video: deviceId ? { deviceId: { exact: deviceId } } : { facingMode: { ideal: "environment" } }
-        });
+      try {
+        const supported = await window.BarcodeDetector.getSupportedFormats();
         if (elements["scanner-dialog"].closed) {
-          cameraStream.getTracks().forEach((track) => track.stop());
-          cameraStream = null;
+          stopScanner();
           return;
         }
-        elements["scanner-video"].srcObject = cameraStream;
-        await elements["scanner-video"].play();
-        cameraTimer = window.setInterval(scanCameraFrame, 250);
-        return;
+        const preferred = ["ean_13", "ean_8", "code_128", "upc_a", "upc_e", "qr_code"];
+        const formats = preferred.filter((format) => supported.includes(format));
+        if (formats.length) {
+          cameraDetector = new window.BarcodeDetector({ formats });
+          cameraTimer = window.setInterval(scanCameraFrame, 250);
+          elements["scanner-message"].textContent = "Kamera aktiv \u2013 Barcode mittig in den Rahmen halten.";
+          return;
+        }
+      } catch {
+        cameraDetector = null;
       }
     }
+    await startZxingScanner();
+  }
+  async function requestCameraStream(deviceId) {
+    const videoConstraints = [];
+    if (deviceId) videoConstraints.push({ deviceId: { exact: deviceId } });
+    videoConstraints.push({ facingMode: { ideal: "environment" } }, true);
+    let lastError;
+    for (const video of videoConstraints) {
+      try {
+        return await navigator.mediaDevices.getUserMedia({ audio: false, video });
+      } catch (error) {
+        lastError = error;
+        if (["NotAllowedError", "SecurityError", "NotSupportedError"].includes(error.name)) {
+          break;
+        }
+      }
+    }
+    throw lastError || new Error("Keine Kamera verf\xFCgbar.");
+  }
+  async function startZxingScanner() {
+    if (!cameraStream || elements["scanner-dialog"].closed) return;
     const reader = new BrowserMultiFormatReader2();
-    const controls = await reader.decodeFromVideoDevice(
-      deviceId,
+    elements["scanner-message"].textContent = "Kamera aktiv \u2013 Barcode mittig in den Rahmen halten.";
+    const controls = await reader.decodeFromStream(
+      cameraStream,
       elements["scanner-video"],
       (result, error) => {
         if (result && !scanAccepted) {
           useScannedBarcode(result.getText());
         } else if (error && !["NotFoundException", "ChecksumException", "FormatException"].includes(error.name)) {
-          elements["scanner-message"].textContent = `Scan fehlgeschlagen: ${error.message}`;
-          stopScanner();
+          showScannerError(error);
         }
       }
     );
@@ -85037,12 +85073,37 @@ Trotzdem speichern?`)) return;
       const codes = await cameraDetector.detect(elements["scanner-video"]);
       const value = codes.find((code) => code.rawValue)?.rawValue;
       if (value) useScannedBarcode(value);
-    } catch (error) {
-      elements["scanner-message"].textContent = `Scan fehlgeschlagen: ${error.message}`;
-      stopScanner();
+    } catch {
+      if (elements["scanner-dialog"].closed) return;
+      if (cameraTimer) window.clearInterval(cameraTimer);
+      cameraTimer = null;
+      cameraDetector = null;
+      try {
+        await startZxingScanner();
+      } catch (error) {
+        showScannerError(error);
+      }
     } finally {
       cameraBusy = false;
     }
+  }
+  function cameraErrorMessage(error) {
+    const messages = {
+      NotAllowedError: "Der Kamerazugriff wurde blockiert. Erlaube der Website den Kamerazugriff in den Browser- und Ger\xE4teeinstellungen.",
+      SecurityError: "Der Browser blockiert die Kamera. \xD6ffne die Website \xFCber HTTPS und pr\xFCfe die Website-Berechtigungen.",
+      NotFoundError: "Es wurde keine Kamera gefunden. Schlie\xDFe eine Kamera an oder w\xE4hle in den Einstellungen eine verf\xFCgbare Kamera.",
+      DevicesNotFoundError: "Es wurde keine Kamera gefunden. Schlie\xDFe eine Kamera an oder w\xE4hle in den Einstellungen eine verf\xFCgbare Kamera.",
+      NotReadableError: "Die Kamera ist gerade nicht verf\xFCgbar. Schlie\xDFe andere Apps oder Browser-Tabs, die sie verwenden, und versuche es erneut.",
+      TrackStartError: "Die Kamera konnte nicht gestartet werden. Schlie\xDFe andere Apps, die sie verwenden, und versuche es erneut.",
+      OverconstrainedError: "Die ausgew\xE4hlte Kamera ist nicht mehr verf\xFCgbar. W\xE4hle in den Einstellungen \u201EAutomatisch w\xE4hlen\u201C und versuche es erneut.",
+      AbortError: "Der Kamerastart wurde unterbrochen. Versuche es erneut."
+    };
+    return messages[error?.name] || error?.message || "Pr\xFCfe die Kameraberechtigung und versuche es erneut.";
+  }
+  function showScannerError(error) {
+    stopScanner();
+    elements["scanner-message"].textContent = cameraErrorMessage(error);
+    elements["scanner-retry-button"].hidden = false;
   }
   function stopScanner() {
     if (cameraTimer) window.clearInterval(cameraTimer);
@@ -85176,6 +85237,11 @@ Trotzdem speichern?`)) return;
     elements["scan-open-button"].addEventListener("click", openScanner);
     elements["dashboard-scan-button"].addEventListener("click", openScanner);
     elements["scanner-dialog"].addEventListener("close", stopScanner);
+    elements["scanner-retry-button"].addEventListener("click", () => {
+      elements["scanner-message"].textContent = "Kamera wird gestartet \u2026";
+      elements["scanner-retry-button"].hidden = true;
+      startScanner().catch(showScannerError);
+    });
     elements["manual-scan-form"].addEventListener("submit", (event) => {
       event.preventDefault();
       const value = elements["manual-barcode"].value.trim();

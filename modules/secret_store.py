@@ -93,6 +93,33 @@ def protect_secret(value: str) -> str:
     raise RuntimeError(f"Geschützte Schlüssel werden auf {sys.platform} nicht unterstützt.")
 
 
+def replace_secret(value: str, protected_value: str) -> str:
+    if protected_value.startswith(_KEYRING_PREFIX) and sys.platform.startswith("linux"):
+        reference = protected_value[len(_KEYRING_PREFIX):]
+        try:
+            _linux_keyring().set_password(_KEYRING_SERVICE, reference, value)
+        except Exception as exc:
+            raise RuntimeError(
+                "Der Linux-Schlüsselbund ist nicht verfügbar. Starten Sie die App in einer "
+                "Desktop-Sitzung mit entsperrtem GNOME Keyring."
+            ) from exc
+        return protected_value
+    return protect_secret(value)
+
+
+def forget_secret(protected_value: str) -> None:
+    if not protected_value.startswith(_KEYRING_PREFIX) or not sys.platform.startswith("linux"):
+        return
+    reference = protected_value[len(_KEYRING_PREFIX):]
+    keyring = _linux_keyring()
+    try:
+        keyring.delete_password(_KEYRING_SERVICE, reference)
+    except keyring.errors.PasswordDeleteError:
+        return
+    except Exception as exc:
+        raise RuntimeError("Der gespeicherte Schlüssel konnte nicht aus dem Linux-Schlüsselbund entfernt werden.") from exc
+
+
 def unprotect_secret(value: str) -> str:
     if value.startswith(_KEYRING_PREFIX):
         if not sys.platform.startswith("linux"):

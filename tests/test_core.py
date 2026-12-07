@@ -3,6 +3,7 @@ import unittest
 from pathlib import Path
 import os
 import sys
+import time
 import base64
 import json
 import sqlite3
@@ -28,7 +29,8 @@ import qrcode
 import zxingcpp
 from PIL import Image
 from modules.cloud_sync import apply_cloud_snapshot, canonical_json, local_snapshot, plan_sync
-from modules.secret_store import protect_secret, unprotect_secret
+from modules.secret_store import forget_secret, protect_secret, replace_secret, unprotect_secret
+from modules.supabase_account import SupabaseAccountClient
 from modules.supabase_config_file import decrypt_supabase_config, encrypt_supabase_config
 from modules.usage_guides import (
     GUIDE_END, GUIDE_START, has_auto_usage_guide, update_auto_usage_guide,
@@ -801,6 +803,184 @@ class CoreTests(unittest.TestCase):
         ]
         self.assertEqual(event_changes, ["event_items", "events"])
 
+    def test_supabase_account_sign_up_requires_a_long_password(self):
+        client = SupabaseAccountClient(
+            "https://eventtech.supabase.co", "public-test-key"
+        )
+        with patch("modules.supabase_account.urlopen") as request:
+            with self.assertRaisesRegex(ValueError, "mindestens 12 Zeichen"):
+                client.sign_up("person@example.com", "short")
+        request.assert_not_called()
+
+    def test_supabase_account_login_rejects_pending_users(self):
+        def fake_urlopen(request, timeout):
+            if "/auth/v1/token?" in request.full_url:
+                body = {
+                    "access_token": "access-token",
+                    "refresh_token": "refresh-token",
+                    "expires_in": 3600,
+                }
+            elif request.full_url.endswith("/auth/v1/user"):
+                body = {"id": "user-1", "email": "person@example.com"}
+            else:
+                body = [{"status": "pending", "role": "user"}]
+            return BytesIO(json.dumps(body).encode("utf-8"))
+
+        client = SupabaseAccountClient(
+            "https://eventtech.supabase.co", "public-test-key"
+        )
+        with patch("modules.supabase_account.urlopen", side_effect=fake_urlopen):
+            with self.assertRaisesRegex(RuntimeError, "wartet noch auf die Freigabe"):
+                client.sign_in("person@example.com", "correct horse battery")
+        self.assertIsNone(client.session)
+
+    def test_supabase_account_login_accepts_approved_users(self):
+        def fake_urlopen(request, timeout):
+            if "/auth/v1/token?" in request.full_url:
+                body = {
+                    "access_token": "access-token",
+                    "refresh_token": "refresh-token",
+                    "expires_in": 3600,
+                }
+            elif request.full_url.endswith("/auth/v1/user"):
+                body = {"id": "user-1", "email": "person@example.com"}
+            else:
+                body = [{"status": "approved", "role": "user"}]
+            return BytesIO(json.dumps(body).encode("utf-8"))
+
+        client = SupabaseAccountClient(
+            "https://eventtech.supabase.co", "public-test-key"
+        )
+        with patch("modules.supabase_account.urlopen", side_effect=fake_urlopen):
+            result = client.sign_in("person@example.com", "correct horse battery")
+
+        self.assertEqual(result["session"]["access_token"], "access-token")
+        self.assertEqual(result["profile"]["status"], "approved")
+
+    def test_supabase_account_does_not_call_admin_rpc_for_regular_users(self):
+        requests = []
+
+        def fake_urlopen(request, timeout):
+            requests.append(request)
+            if request.full_url.endswith("/auth/v1/user"):
+                body = {"id": "user-1", "email": "person@example.com"}
+            else:
+                body = [{"status": "approved", "role": "user"}]
+            return BytesIO(json.dumps(body).encode("utf-8"))
+
+        client = SupabaseAccountClient(
+            "https://eventtech.supabase.co",
+            "public-test-key",
+            {
+                "access_token": "access-token",
+                "refresh_token": "refresh-token",
+                "expires_at": time.time() + 3600,
+            },
+        )
+        with patch("modules.supabase_account.urlopen", side_effect=fake_urlopen):
+            with self.assertRaisesRegex(RuntimeError, "Administrator"):
+                client.list_pending_users()
+
+        self.assertFalse(any("/rpc/" in request.full_url for request in requests))
+
+    def test_supabase_account_cloud_sync_uses_approved_bearer_session(self):
+        requests = []
+
+        def fake_urlopen(request, timeout):
+            requests.append(request)
+            if request.full_url.endswith("/auth/v1/user"):
+                body = {"id": "user-1", "email": "person@example.com"}
+            elif "eventtech_web_profiles" in request.full_url:
+                body = [{"status": "approved", "role": "user"}]
+            elif request.full_url.endswith("/rest/v1/sync_records?select=id,entity_type,data,revision,deleted&order=id"):
+                body = []
+            elif request.full_url.endswith("/rest/v1/rpc/eventtech_web_apply_sync"):
+                body = {"conflicts": []}
+            else:
+                raise AssertionError(f"Unexpected request: {request.full_url}")
+            return BytesIO(json.dumps(body).encode("utf-8"))
+
+        client = SupabaseAccountClient(
+            "https://eventtech.supabase.co",
+            "public-test-key",
+            {
+                "access_token": "approved-access-token",
+                "refresh_token": "approved-refresh-token",
+                "expires_at": time.time() + 3600,
+            },
+        )
+        with patch("modules.supabase_account.urlopen", side_effect=fake_urlopen):
+            self.assertEqual(client.pull(), [])
+            self.assertEqual(client.push([{"id": "record-1"}]), [])
+
+        protected_requests = [
+            request for request in requests
+            if "/rest/v1/" in request.full_url
+        ]
+        self.assertTrue(protected_requests)
+        self.assertTrue(all(
+            request.get_header("Authorization") == "Bearer approved-access-token"
+            for request in protected_requests
+        ))
+
+    def test_supabase_account_refreshes_session_before_cloud_sync(self):
+        refresh_requests = []
+
+        def fake_urlopen(request, timeout):
+            if "grant_type=refresh_token" in request.full_url:
+                refresh_requests.append(request)
+                body = {
+                    "access_token": "new-access-token",
+                    "refresh_token": "new-refresh-token",
+                    "expires_in": 3600,
+                }
+            elif request.full_url.endswith("/auth/v1/user"):
+                body = {"id": "user-1", "email": "person@example.com"}
+            elif "eventtech_web_profiles" in request.full_url:
+                body = [{"status": "approved", "role": "user"}]
+            elif "/rest/v1/sync_records?" in request.full_url:
+                body = []
+            else:
+                raise AssertionError(f"Unexpected request: {request.full_url}")
+            return BytesIO(json.dumps(body).encode("utf-8"))
+
+        client = SupabaseAccountClient(
+            "https://eventtech.supabase.co",
+            "public-test-key",
+            {
+                "access_token": "expired-access-token",
+                "refresh_token": "old-refresh-token",
+                "expires_at": time.time() - 10,
+            },
+        )
+        with patch("modules.supabase_account.urlopen", side_effect=fake_urlopen):
+            self.assertEqual(client.pull(), [])
+
+        self.assertEqual(len(refresh_requests), 1)
+        self.assertEqual(client.session["access_token"], "new-access-token")
+        self.assertEqual(client.session["refresh_token"], "new-refresh-token")
+
+    def test_desktop_settings_include_optional_supabase_account_access(self):
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PySide6.QtWidgets import QApplication, QTabWidget
+        from main import MainWindow
+
+        app = QApplication.instance() or QApplication([])
+        with patch("main.Database", return_value=self.db):
+            window = MainWindow()
+        try:
+            settings_page = window.pages.widget(8)
+            tabs = settings_page.findChild(QTabWidget)
+            tab_names = [tabs.tabText(index) for index in range(tabs.count())]
+            self.assertIn("Supabase-Konto", tab_names)
+            self.assertIn("Cloud-Synchronisierung", tab_names)
+            self.assertIn("offline", window.account_status.text().lower())
+            self.assertFalse(window.account_logout_button.isEnabled())
+            self.assertGreater(window.menu.count(), 0)
+        finally:
+            window.close()
+            app.processEvents()
+
     @unittest.skipUnless(sys.platform == "win32", "Windows DPAPI test")
     def test_cloud_shared_key_is_protected_with_windows_dpapi(self):
         secret = "sample shared organization key"
@@ -823,6 +1003,25 @@ class CoreTests(unittest.TestCase):
             self.assertTrue(protected.startswith("keyring:v1:"))
             self.assertNotIn(secret, protected)
             self.assertEqual(unprotect_secret(protected), secret)
+
+    def test_linux_keyring_reuses_and_removes_account_session_reference(self):
+        stored_secrets = {"account-session": "old-token"}
+        keyring = MagicMock()
+        keyring.set_password.side_effect = (
+            lambda service, reference, value: stored_secrets.__setitem__(reference, value)
+        )
+        keyring.delete_password.side_effect = (
+            lambda service, reference: stored_secrets.pop(reference)
+        )
+        protected = "keyring:v1:account-session"
+        with patch("modules.secret_store.sys.platform", "linux"), patch(
+            "modules.secret_store._linux_keyring", return_value=keyring
+        ):
+            updated = replace_secret("new-token", protected)
+            self.assertEqual(updated, protected)
+            self.assertEqual(stored_secrets["account-session"], "new-token")
+            forget_secret(updated)
+        self.assertNotIn("account-session", stored_secrets)
 
     def test_supabase_config_file_encrypts_and_restores_connection_and_shared_key(self):
         settings = {

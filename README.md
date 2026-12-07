@@ -76,30 +76,30 @@ den bereits vorhandenen Cloud-Bestand herunter.
 Für die Ersteinrichtung wird ein Supabase-Projekt benötigt:
 
 1. Erstelle ein Projekt im Supabase-Dashboard und kopiere Projekt-URL sowie den öffentlichen Publishable-/anon-Key.
-2. Führe `supabase\migrations\202611230001_eventtech_sync.sql` einmal im Supabase **SQL Editor** aus.
-3. Führe danach `supabase\migrations\202611270001_eventtech_events.sql` aus, damit Events und
-   Artikelzuordnungen synchronisiert und Reservierungskonflikte auch serverseitig geprüft werden.
-4. Installiere die Supabase CLI und führe im Projektordner `supabase login` sowie
-   `supabase link --project-ref <Projekt-ID>` aus.
-5. Erzeuge in **Einstellungen → Cloud-Synchronisierung** einen Organisationsschlüssel. Trage denselben Wert in
-   den Supabase Function Secrets als `EVENTTECH_SHARED_KEY` ein.
-6. Veröffentliche den Endpunkt mit `supabase functions deploy eventtech-sync --no-verify-jwt`.
-7. Trage Projekt-URL, öffentlichen Key und denselben Organisationsschlüssel unter
-   **Einstellungen → Cloud-Synchronisierung** auf jedem PC ein. Auf dem ersten PC mit dem vorhandenen
-   Inventar auf **Jetzt synchronisieren** klicken; weitere PCs laden diesen Bestand beim ersten Sync.
+2. Richte die benötigten Supabase-Tabellen und Freigaberegeln nach dem Abschnitt
+   **GitHub-Pages-Web-App → Einrichten** ein. Dazu gehören die Basis-, Web-Auth-,
+   Konto-Freigabe- und Event-Migrationen.
+3. Aktiviere in Supabase **Authentication → Providers → Email** die E-Mail-Anmeldung und Registrierung.
+   Erstelle ein Konto, bestätige die E-Mail und richte das erste Admin-Konto wie im Web-App-Abschnitt beschrieben ein.
+4. Trage auf jedem PC unter **Einstellungen → Cloud-Synchronisierung** die Projekt-URL und den öffentlichen
+   Schlüssel ein und speichere die Verbindung.
+5. Öffne **Einstellungen → Supabase-Konto**, erstelle ein Konto oder melde dich mit einem bereits freigegebenen
+   Konto an. Danach unter **Cloud-Synchronisierung** auf **Jetzt synchronisieren** klicken. Auf weiteren PCs
+   meldet sich jeder Benutzer mit seinem eigenen freigegebenen Konto an.
 
-Die App speichert den Organisationsschlüssel pro Windows-Benutzer mit DPAPI verschlüsselt. Den
-`service_role`-Key niemals in der App, im Quellcode oder in einer Nachricht eintragen; die Edge Function
-verwendet ihn nur serverseitig. Alle PCs mit dem gemeinsamen Schlüssel erhalten Zugriff auf denselben Bestand.
-Bei Verlust des Schlüssels muss `EVENTTECH_SHARED_KEY` im Supabase-Dashboard ersetzt und auf allen PCs
-aktualisiert werden.
+Lokale Funktionen bleiben ohne Konto und ohne Internet verfügbar. Nur die Cloud-Synchronisierung benötigt
+ein freigegebenes Konto. Sitzungstoken werden pro Gerät im Windows- bzw. Linux-Schlüsselspeicher geschützt.
+Ältere Desktop-Versionen verwendeten einen gemeinsamen Organisationsschlüssel und eine Edge Function; diese
+Legacy-Einstellungen bleiben für ältere Installationen erhalten, werden von der aktuellen Version aber nicht
+mehr für den Sync verwendet. Den `service_role`-Key niemals in der App, im Quellcode oder in einer Nachricht
+eintragen.
 
 Unter **Einstellungen → Cloud-Synchronisierung** können die Supabase-Verbindungseinstellungen als
 passwortgeschützte JSON-Datei exportiert und auf einem anderen Gerät importiert werden. Die Datei enthält
-URL, öffentlichen Schlüssel und – falls vorhanden – den Organisationsschlüssel, verschlüsselt mit AES-GCM.
-Verwende ein starkes Dateipasswort mit mindestens 12 Zeichen und bewahre es getrennt von der Datei auf.
-Nach dem Import speichert die Desktop-App den Organisationsschlüssel wieder im geschützten Windows- bzw.
-Linux-Schlüsselspeicher.
+URL, öffentlichen Schlüssel und – falls vorhanden – den Legacy-Organisationsschlüssel, verschlüsselt mit
+AES-GCM. Sitzungstoken werden niemals exportiert. Verwende ein starkes Dateipasswort mit mindestens 12 Zeichen
+und bewahre es getrennt von der Datei auf. Nach dem Import meldet sich jeder Benutzer separat mit seinem
+freigegebenen Konto an.
 
 ## GitHub-Pages-Web-App
 
@@ -158,8 +158,9 @@ gehören niemals in die Webseite oder das öffentliche Repository.
    Der Workflow `.github\workflows\deploy-web.yml` veröffentlicht den Ordner `web` automatisch nach Pushes
    auf `main`; ein manueller Start ist auch unter **Actions → Deploy inventory web app → Run workflow** möglich.
 10. Rufe `https://gggamingkarotte-byte.github.io/EventTechBarcodeManager/` auf und melde dich mit deinem
-   Admin-Konto an. In **Einstellungen → Konten freigeben** kannst du neue Registrierungen genehmigen oder
-   ablehnen. Die Anmeldung bleibt auf dem jeweiligen Browser gespeichert; auf gemeinsam genutzten Geräten
+   Admin-Konto an. Unter **Einstellungen → Konten freigeben** kannst du neue Registrierungen genehmigen
+   oder ablehnen. In der Desktop-App stehen dieselben Freigabeaktionen unter **Einstellungen →
+   Supabase-Konto** bereit. Die Anmeldung bleibt auf dem jeweiligen Gerät gespeichert; auf gemeinsam genutzten Geräten
    nach der Nutzung abmelden.
 
 Die voreingestellte Browserverbindung kann bei Bedarf unter **Einstellungen → Supabase-Verbindung** als
@@ -168,7 +169,6 @@ und öffentlichen Schlüssel; der Browser speichert den Organisationsschlüssel 
 Desktop-Datei wird dieser Schlüssel daher nicht in der Website abgelegt. Das Dateipasswort muss mindestens
 12 Zeichen lang sein.
 
-Für die Desktop-App-Cloud-Synchronisierung richte zusätzlich die oben beschriebene Edge Function ein.
 Für lokale Web-Entwicklung installiere Node.js, führe `npm ci` und `npm run build` im Ordner `web` aus und
 öffne `web` über einen lokalen HTTPS- oder HTTP-Server.
 
@@ -239,7 +239,8 @@ Nach dem Push der Paketierung auf `main`:
    `sudo apt install ./eventtech-barcode-manager_*_arm64.deb`
 4. Starte **EventTech Barcode Manager** über das Anwendungsmenü.
 
-Der Installer richtet GNOME Keyring als geschützten Speicher für Cloud- und Scanner-Schlüssel ein. Die
-Cloud-Schlüssel von Windows werden nicht automatisch übertragen; gib den Organisationsschlüssel unter Linux
-erneut ein. USB- und Bluetooth-HID-Scanner funktionieren als Tastatureingabe; die Auswahl einzelner Scanner-
+Der Installer richtet GNOME Keyring als geschützten Speicher für Cloud-Sitzungen und Scanner-Schlüssel ein.
+Nach dem Eintragen der Supabase-Projektverbindung meldet sich jeder Benutzer unter **Einstellungen →
+Supabase-Konto** mit seinem freigegebenen Konto an. Sitzungen von Windows werden nicht automatisch
+übertragen. USB- und Bluetooth-HID-Scanner funktionieren als Tastatureingabe; die Auswahl einzelner Scanner-
 Geräte bleibt Windows vorbehalten.
