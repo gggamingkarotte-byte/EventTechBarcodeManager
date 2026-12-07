@@ -23,6 +23,7 @@
     </a>
     <div class="topbar-right">
       <span class="connection-state" id="connection-state"><i></i> Nicht verbunden</span>
+      <span class="last-sync-time" id="last-sync-time">Daten noch nicht aktualisiert</span>
       <button class="button button-quiet" id="logout-button" type="button" hidden>Abmelden</button>
     </div>
   </header>
@@ -115,6 +116,16 @@
           <span class="metric-label">EINSATZBEREIT</span>
           <strong id="metric-ready">—</strong>
           <span class="metric-foot">Aktueller Gerätestatus</span>
+        </article>
+        <article class="metric-card">
+          <span class="metric-label">WARTUNG ERFORDERLICH</span>
+          <strong id="metric-maintenance">—</strong>
+          <span class="metric-foot">Artikel mit Wartungsbedarf</span>
+        </article>
+        <article class="metric-card">
+          <span class="metric-label">OFFENE RÜCKGABEN</span>
+          <strong id="metric-open-returns">—</strong>
+          <span class="metric-foot">Ausgegebene Stücke ohne Rückgabe</span>
         </article>
       </section>
 

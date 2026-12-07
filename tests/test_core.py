@@ -4,6 +4,7 @@ from pathlib import Path
 import os
 import sys
 import base64
+import hashlib
 import json
 import sqlite3
 import re
@@ -21,7 +22,15 @@ from modules.dmx import create_mode, set_channel
 from modules.events import (
     ReservationConflictError,
     delete_event,
+    open_return_quantity,
     save_event,
+)
+from modules.updater import (
+    RELEASES_PAGE_URL,
+    REPOSITORY,
+    UpdateCandidate,
+    download_update,
+    latest_update,
 )
 from modules.ipad_scanner import IpadScannerServer
 import qrcode
@@ -171,7 +180,7 @@ class CoreTests(unittest.TestCase):
     def test_multiple_barcode_selection_can_be_added_and_scaled_together(self):
         os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
         from PySide6.QtCore import QItemSelectionModel
-        from PySide6.QtWidgets import QApplication
+        from PySide6.QtWidgets import QApplication, QTabWidget
 
         app = QApplication.instance() or QApplication([])
         from main import MainWindow
@@ -184,6 +193,11 @@ class CoreTests(unittest.TestCase):
         with patch("main.Database", return_value=self.db):
             window = MainWindow()
         try:
+            settings_tabs = window.pages.widget(8).findChild(QTabWidget)
+            self.assertIn(
+                "Software-Update",
+                [settings_tabs.tabText(index) for index in range(settings_tabs.count())],
+            )
             window.refresh_barcode_library()
             library_selection = window.barcode_library_table.selectionModel()
             for row in range(2):
@@ -679,6 +693,167 @@ class CoreTests(unittest.TestCase):
         )
         with self.assertRaisesRegex(ValueError, "Ausgabe"):
             delete_event(self.db, event_id)
+
+    def test_open_return_quantity_counts_only_active_unreturned_and_not_missing_units(self):
+        article_id = create_article(self.db, {"name": "Lampe", "quantity": 10})
+        save_event(
+            self.db,
+            {"name": "Aktives Event", "start_date": "2026-12-20", "end_date": "2026-12-20"},
+            [{
+                "article_id": article_id,
+                "required_quantity": 5,
+                "issued_quantity": 4,
+                "returned_quantity": 1,
+                "missing_quantity": 1,
+            }],
+        )
+        save_event(
+            self.db,
+            {
+                "name": "Abgeschlossenes Event",
+                "start_date": "2026-12-21",
+                "end_date": "2026-12-21",
+                "status": "Abgeschlossen",
+            },
+            [{
+                "article_id": article_id,
+                "required_quantity": 2,
+                "issued_quantity": 2,
+                "returned_quantity": 2,
+            }],
+        )
+
+        self.assertEqual(open_return_quantity(self.db), 2)
+
+    def test_updater_selects_matching_windows_asset_from_same_version_releases(self):
+        windows_asset = {
+            "name": "EventTechBarcodeManager-Setup-1.2.0.exe",
+            "browser_download_url": (
+                f"https://github.com/{REPOSITORY}/releases/download/v1.2.0/"
+                "EventTechBarcodeManager-Setup-1.2.0.exe"
+            ),
+            "digest": f"sha256:{'a' * 64}",
+            "size": 1024,
+        }
+        releases = [
+            {
+                "tag_name": "v1.2.0-Linux",
+                "html_url": f"{RELEASES_PAGE_URL}/tag/v1.2.0-Linux",
+                "assets": [],
+            },
+            {
+                "tag_name": "v1.2.0",
+                "html_url": f"{RELEASES_PAGE_URL}/tag/v1.2.0",
+                "assets": [windows_asset],
+            },
+        ]
+
+        candidate = latest_update(
+            "1.1.0",
+            releases=releases,
+            operating_system="win32",
+            machine="AMD64",
+        )
+
+        self.assertEqual(candidate.version, "1.2.0")
+        self.assertEqual(candidate.asset_name, windows_asset["name"])
+        self.assertTrue(candidate.can_install)
+
+    def test_updater_selects_architecture_specific_linux_package(self):
+        asset = {
+            "name": "eventtech-barcode-manager_1.2.0_arm64.deb",
+            "browser_download_url": (
+                f"https://github.com/{REPOSITORY}/releases/download/v1.2.0/"
+                "eventtech-barcode-manager_1.2.0_arm64.deb"
+            ),
+            "digest": f"sha256:{'b' * 64}",
+            "size": 2048,
+        }
+        candidate = latest_update(
+            "1.1.0",
+            releases=[{
+                "tag_name": "v1.2.0",
+                "html_url": f"{RELEASES_PAGE_URL}/tag/v1.2.0",
+                "assets": [asset],
+            }],
+            operating_system="linux",
+            machine="aarch64",
+        )
+
+        self.assertEqual(candidate.asset_name, asset["name"])
+        self.assertTrue(candidate.can_install)
+
+    def test_updater_does_not_offer_same_version_release_as_an_update(self):
+        release = {
+            "tag_name": "v1.1.0-Linux",
+            "html_url": f"{RELEASES_PAGE_URL}/tag/v1.1.0-Linux",
+            "assets": [],
+        }
+
+        self.assertIsNone(latest_update("1.1.0", releases=[release]))
+
+    def test_updater_falls_back_to_release_page_without_matching_linux_package(self):
+        release_url = f"{RELEASES_PAGE_URL}/tag/v1.2.0-Linux"
+        candidate = latest_update(
+            "1.1.0",
+            releases=[{
+                "tag_name": "v1.2.0-Linux",
+                "html_url": release_url,
+                "assets": [{"name": "eventtech-linux-arm64.zip"}],
+            }],
+            operating_system="linux",
+            machine="aarch64",
+        )
+
+        self.assertEqual(candidate.release_url, release_url)
+        self.assertFalse(candidate.can_install)
+
+    def test_updater_download_verifies_github_digest(self):
+        payload = b"verified installer test data"
+        download_url = (
+            f"https://github.com/{REPOSITORY}/releases/download/v1.2.0/update.exe"
+        )
+        response = MagicMock()
+        response.geturl.return_value = download_url
+        response.read.side_effect = [payload, b""]
+        response.__enter__.return_value = response
+        candidate = UpdateCandidate(
+            version="1.2.0",
+            release_url=f"{RELEASES_PAGE_URL}/tag/v1.2.0",
+            asset_name="update.exe",
+            download_url=download_url,
+            sha256=hashlib.sha256(payload).hexdigest(),
+            size=len(payload),
+        )
+
+        with patch("modules.updater.urllib.request.urlopen", return_value=response):
+            downloaded = download_update(candidate)
+        try:
+            self.assertEqual(downloaded.read_bytes(), payload)
+        finally:
+            downloaded.unlink()
+
+    def test_updater_rejects_download_with_wrong_digest(self):
+        payload = b"tampered installer"
+        download_url = (
+            f"https://github.com/{REPOSITORY}/releases/download/v1.2.0/update.exe"
+        )
+        response = MagicMock()
+        response.geturl.return_value = download_url
+        response.read.side_effect = [payload, b""]
+        response.__enter__.return_value = response
+        candidate = UpdateCandidate(
+            version="1.2.0",
+            release_url=f"{RELEASES_PAGE_URL}/tag/v1.2.0",
+            asset_name="update.exe",
+            download_url=download_url,
+            sha256="0" * 64,
+            size=len(payload),
+        )
+
+        with patch("modules.updater.urllib.request.urlopen", return_value=response):
+            with self.assertRaisesRegex(ValueError, "SHA-256-Prüfung"):
+                download_update(candidate)
 
     def test_event_dialog_loads_article_assignments_and_issue_return_values(self):
         os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")

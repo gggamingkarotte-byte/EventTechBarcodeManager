@@ -11,6 +11,7 @@ import { hasAutoUsageGuide, updateAutoUsageGuide } from "./usage-guides.js";
 
 const CONFIG_STORAGE_KEY = "eventtech.web.config.v1";
 const SESSION_STORAGE_KEY = "eventtech.web.session.v1";
+const LAST_SYNC_STORAGE_KEY = "eventtech.web.last-sync.v1";
 const PAGE_SIZE = 1000;
 const SYNC_ENTITY_ORDER = [
   "warehouses", "racks", "levels", "boxes", "articles", "barcodes", "movements",
@@ -51,9 +52,10 @@ let supabaseConfigFileMode = "export";
 
 function cacheElements() {
   [
-    "boot-screen", "topbar", "connection-state", "gate", "app-shell", "logout-button",
+    "boot-screen", "topbar", "connection-state", "last-sync-time", "gate", "app-shell", "logout-button",
     "config-form", "project-url", "publishable-key", "login-form", "email", "password",
-    "login-button", "create-account-button", "inventory", "metric-articles", "metric-locations", "metric-ready", "article-rows",
+    "login-button", "create-account-button", "inventory", "metric-articles", "metric-locations",
+    "metric-ready", "metric-maintenance", "metric-open-returns", "article-rows",
     "empty-state", "empty-title", "empty-copy", "empty-create-button", "search-input",
     "status-filter", "refresh-button", "new-article-button", "scan-open-button",
     "signed-in-email", "location-cards", "article-dialog", "article-dialog-title",
@@ -124,6 +126,21 @@ function setConnectionStatus(message, connected = false) {
   const state = elements["connection-state"];
   state.classList.toggle("is-connected", connected);
   state.innerHTML = `<i></i>${escapeHtml(message)}`;
+}
+
+function updateLastSyncDisplay(timestamp) {
+  const date = timestamp ? new Date(timestamp) : null;
+  elements["last-sync-time"].textContent = date && !Number.isNaN(date.getTime())
+    ? `Zuletzt aktualisiert: ${date.toLocaleString("de-DE", { dateStyle: "short", timeStyle: "short" })}`
+    : "Daten noch nicht aktualisiert";
+}
+
+function restoreLastSyncDisplay() {
+  try {
+    updateLastSyncDisplay(readStorage(LAST_SYNC_STORAGE_KEY));
+  } catch (error) {
+    showToast(`Letzter Aktualisierungszeitpunkt konnte nicht gelesen werden: ${error.message}`, true);
+  }
 }
 
 function showToast(message, isError = false, duration = 5200) {
@@ -335,6 +352,13 @@ async function loadCloudRecords() {
   recordsById = new Map(records.map((record) => [record.id, record]));
   renderInventory();
   renderWorkspace();
+  const timestamp = new Date().toISOString();
+  updateLastSyncDisplay(timestamp);
+  try {
+    writeStorage(LAST_SYNC_STORAGE_KEY, timestamp);
+  } catch (error) {
+    showToast(`Aktualisierungszeitpunkt konnte nicht gespeichert werden: ${error.message}`, true);
+  }
 }
 
 function typeRecords(entityType) {
@@ -512,6 +536,22 @@ function renderInventory() {
     allLocations.levels.length + allLocations.boxes.length
   ).toLocaleString("de");
   elements["metric-ready"].textContent = readyCount.toLocaleString("de");
+  elements["metric-maintenance"].textContent = articles.filter(
+    (record) => record.data.status === "Wartung erforderlich",
+  ).length.toLocaleString("de");
+  const activeEventIds = new Set(typeRecords("events")
+    .filter((record) => !["Abgeschlossen", "Abgesagt"].includes(record.data.status))
+    .map((record) => record.id));
+  const openReturns = typeRecords("event_items").reduce((sum, record) => {
+    if (!activeEventIds.has(record.data.event_id)) return sum;
+    return sum + Math.max(
+      0,
+      Number(record.data.issued_quantity || 0) -
+        Number(record.data.returned_quantity || 0) -
+        Number(record.data.missing_quantity || 0),
+    );
+  }, 0);
+  elements["metric-open-returns"].textContent = openReturns.toLocaleString("de");
   elements["article-rows"].innerHTML = filtered.map((record) =>
     renderArticleRow(record, barcodesByArticle),
   ).join("");
@@ -2870,6 +2910,7 @@ function bindEvents() {
 async function initialize() {
   cacheElements();
   bindEvents();
+  restoreLastSyncDisplay();
   const keyboard = document.querySelector("kbd");
   if (keyboard) keyboard.textContent = /Mac|iPhone|iPad/.test(navigator.platform) ? "⌘ K" : "Ctrl K";
   window.setTimeout(() => elements["boot-screen"].classList.add("is-ready"), 180);

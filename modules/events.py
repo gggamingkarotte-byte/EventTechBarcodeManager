@@ -16,6 +16,22 @@ EVENT_STATUSES = (
 INACTIVE_EVENT_STATUSES = {"Abgeschlossen", "Abgesagt"}
 
 
+def open_return_quantity(db: Database) -> int:
+    rows = db.query(
+        """SELECT COALESCE(SUM(
+                   CASE
+                       WHEN ei.issued_quantity > ei.returned_quantity + ei.missing_quantity
+                       THEN ei.issued_quantity - ei.returned_quantity - ei.missing_quantity
+                       ELSE 0
+                   END
+               ), 0) AS quantity
+           FROM event_items ei
+           JOIN events e ON e.id=ei.event_id
+           WHERE e.status NOT IN ('Abgeschlossen','Abgesagt')"""
+    )
+    return int(rows[0]["quantity"])
+
+
 class ReservationConflictError(ValueError):
     def __init__(self, conflicts: list[dict]):
         self.conflicts = conflicts

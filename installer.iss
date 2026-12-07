@@ -1,5 +1,5 @@
 #define AppName "EventTech Barcode Manager"
-#define AppVersion "1.1.0"
+#define AppVersion "1.1.1"
 #define AppExeName "EventTechBarcodeManager.exe"
 #ifndef AppSourceDir
   #define AppSourceDir "dist\EventTechBarcodeManager"

@@ -35,13 +35,22 @@ Unter **Events** lassen sich Veranstaltungen mit Zeitraum, Ort, Ansprechpartner,
 Notizen erfassen. Jedem Event können einzelne vorhandene Artikel mit benötigter, ausgegebener,
 zurückgegebener, fehlender und beschädigter Menge zugeordnet werden. Überlappende Reservierungen werden
 gegen den Artikelbestand geprüft und bei einem Konflikt nicht gespeichert. Events mit noch offenen
-Rückgaben können nicht gelöscht werden. Die lokale Datenbank legt die Eventtabellen automatisch an.
+Rückgaben können nicht gelöscht werden. Das Dashboard zeigt zusätzlich die Stückzahl noch offener Rückgaben
+und Artikel mit erforderlicher Wartung. Die lokale Datenbank legt die Eventtabellen automatisch an.
 
 ## Datenablage
 
 - Datenbank: `%LOCALAPPDATA%\EventTechBarcodeManager\eventtech.db`
 - Fotos und Dokumente: `%LOCALAPPDATA%\EventTechBarcodeManager\Dateien`
 - Backups: `%LOCALAPPDATA%\EventTechBarcodeManager\Backups`
+
+## Software-Updates
+
+Unter **Einstellungen → Software-Update** kann die Desktop-App manuell nach neuen GitHub-Releases suchen.
+Ein passender Windows-Installer oder Linux-`.deb` wird erst nach Bestätigung heruntergeladen und vor dem
+Start per SHA-256 geprüft. Unter Linux setzt die automatische Installation `pkexec` und `apt-get` voraus.
+Wenn für das System kein passendes Installationspaket verfügbar ist, öffnet die App stattdessen die offizielle
+Release-Seite.
 
 ## Scanner
 
@@ -71,7 +80,8 @@ Die Cloud-Funktion verwendet Supabase. SQLite bleibt die lokale Offline-Datenban
 Cloud-Verbindung automatisch beim Start und anschließend etwa alle fünf Minuten abgeglichen; **Jetzt
 synchronisieren** startet einen sofortigen Abgleich. Bei Änderungen desselben Datensatzes auf mehreren PCs
 fragt die App, ob die lokale oder die Cloud-Version behalten werden soll. Leere/neu installierte PCs laden
-den bereits vorhandenen Cloud-Bestand herunter.
+den bereits vorhandenen Cloud-Bestand herunter. Nach einem erfolgreichen Abgleich zeigt die App den
+Zeitpunkt der letzten Synchronisierung in den Cloud-Einstellungen an.
 
 Für die Ersteinrichtung wird ein Supabase-Projekt benötigt:
 
@@ -106,7 +116,9 @@ Linux-Schlüsselspeicher.
 Die browserbasierte App im Ordner `web` unterstützt Anmeldung, Artikelsuche und -bearbeitung,
 Lagerstruktur und Regal-Grafik, DMX-Modi und -Kanäle, Reparaturen, Inventuren, Scan-Verlauf,
 Eventplanung mit Einzelartikel-Zuordnung und Reservierungskonfliktprüfung, optionale automatische
-Bedienhinweise, Barcode-Erzeugung und Etikettendruck, CSV-Export sowie JSON-Backup.
+Bedienhinweise, Barcode-Erzeugung und Etikettendruck, CSV-Export sowie JSON-Backup. Das Dashboard zeigt
+Artikel mit erforderlicher Wartung und offene Event-Rückgaben; der Browser merkt sich außerdem, wann die
+Daten zuletzt erfolgreich aktualisiert wurden.
 Die Kamera kann auf unterstützten
 Geräten als Scanner verwendet werden; USB-/Bluetooth-HID-Scanner funktionieren über das Eingabefeld.
 Fotos und Dokumente lassen sich für Web-Nutzer privat in Supabase speichern.
@@ -213,7 +225,7 @@ build.bat
 ```
 
 Die portable Anwendung wird unter `dist\EventTechBarcodeManager` erzeugt. Mit installiertem Inno Setup 6
-erstellt das Skript zusätzlich `dist\installer\EventTechBarcodeManager-Setup-1.1.0.exe`. Der Build verwendet
+erstellt das Skript zusätzlich `dist\installer\EventTechBarcodeManager-Setup-1.1.1.exe`. Der Build verwendet
 zuerst die lokale virtuelle Umgebung, danach Python aus dem PATH oder den Python-Launcher.
 
 Der Installer erlaubt die Installation nur für den aktuellen Benutzer ohne Administratorrechte oder für alle

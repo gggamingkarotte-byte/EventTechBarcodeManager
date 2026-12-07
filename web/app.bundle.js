@@ -82708,6 +82708,7 @@ ${generated}` : generated;
   // app.js
   var CONFIG_STORAGE_KEY = "eventtech.web.config.v1";
   var SESSION_STORAGE_KEY = "eventtech.web.session.v1";
+  var LAST_SYNC_STORAGE_KEY = "eventtech.web.last-sync.v1";
   var PAGE_SIZE = 1e3;
   var SYNC_ENTITY_ORDER = [
     "warehouses",
@@ -82761,6 +82762,7 @@ ${generated}` : generated;
       "boot-screen",
       "topbar",
       "connection-state",
+      "last-sync-time",
       "gate",
       "app-shell",
       "logout-button",
@@ -82776,6 +82778,8 @@ ${generated}` : generated;
       "metric-articles",
       "metric-locations",
       "metric-ready",
+      "metric-maintenance",
+      "metric-open-returns",
       "article-rows",
       "empty-state",
       "empty-title",
@@ -82936,6 +82940,17 @@ ${generated}` : generated;
     const state = elements["connection-state"];
     state.classList.toggle("is-connected", connected);
     state.innerHTML = `<i></i>${escapeHtml(message)}`;
+  }
+  function updateLastSyncDisplay(timestamp) {
+    const date = timestamp ? new Date(timestamp) : null;
+    elements["last-sync-time"].textContent = date && !Number.isNaN(date.getTime()) ? `Zuletzt aktualisiert: ${date.toLocaleString("de-DE", { dateStyle: "short", timeStyle: "short" })}` : "Daten noch nicht aktualisiert";
+  }
+  function restoreLastSyncDisplay() {
+    try {
+      updateLastSyncDisplay(readStorage(LAST_SYNC_STORAGE_KEY));
+    } catch (error) {
+      showToast(`Letzter Aktualisierungszeitpunkt konnte nicht gelesen werden: ${error.message}`, true);
+    }
   }
   function showToast(message, isError = false, duration = 5200) {
     const toast = document.createElement("div");
@@ -83125,6 +83140,13 @@ ${generated}` : generated;
     recordsById = new Map(records.map((record) => [record.id, record]));
     renderInventory();
     renderWorkspace();
+    const timestamp = (/* @__PURE__ */ new Date()).toISOString();
+    updateLastSyncDisplay(timestamp);
+    try {
+      writeStorage(LAST_SYNC_STORAGE_KEY, timestamp);
+    } catch (error) {
+      showToast(`Aktualisierungszeitpunkt konnte nicht gespeichert werden: ${error.message}`, true);
+    }
   }
   function typeRecords(entityType) {
     return records.filter((record) => record.entity_type === entityType);
@@ -83288,6 +83310,18 @@ ${generated}` : generated;
     elements["metric-articles"].textContent = articles.length.toLocaleString("de");
     elements["metric-locations"].textContent = (allLocations.warehouses.length + allLocations.racks.length + allLocations.levels.length + allLocations.boxes.length).toLocaleString("de");
     elements["metric-ready"].textContent = readyCount.toLocaleString("de");
+    elements["metric-maintenance"].textContent = articles.filter(
+      (record) => record.data.status === "Wartung erforderlich"
+    ).length.toLocaleString("de");
+    const activeEventIds = new Set(typeRecords("events").filter((record) => !["Abgeschlossen", "Abgesagt"].includes(record.data.status)).map((record) => record.id));
+    const openReturns = typeRecords("event_items").reduce((sum, record) => {
+      if (!activeEventIds.has(record.data.event_id)) return sum;
+      return sum + Math.max(
+        0,
+        Number(record.data.issued_quantity || 0) - Number(record.data.returned_quantity || 0) - Number(record.data.missing_quantity || 0)
+      );
+    }, 0);
+    elements["metric-open-returns"].textContent = openReturns.toLocaleString("de");
     elements["article-rows"].innerHTML = filtered.map(
       (record) => renderArticleRow(record, barcodesByArticle)
     ).join("");
@@ -85472,6 +85506,7 @@ Trotzdem speichern?`)) return;
   async function initialize() {
     cacheElements();
     bindEvents();
+    restoreLastSyncDisplay();
     const keyboard = document.querySelector("kbd");
     if (keyboard) keyboard.textContent = /Mac|iPhone|iPad/.test(navigator.platform) ? "\u2318 K" : "Ctrl K";
     window.setTimeout(() => elements["boot-screen"].classList.add("is-ready"), 180);

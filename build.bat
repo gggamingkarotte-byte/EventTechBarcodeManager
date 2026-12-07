@@ -39,7 +39,7 @@ if exist "%LOCALAPPDATA%\Programs\Inno Setup 6\ISCC.exe" set "ISCC=%LOCALAPPDATA
 if defined ISCC (
   "%ISCC%" /Qp "installer.iss"
   if errorlevel 1 goto failed
-  echo Installer: dist\installer\EventTechBarcodeManager-Setup-1.1.0.exe
+  echo Installer: dist\installer\EventTechBarcodeManager-Setup-1.1.1.exe
 ) else (
   echo Inno Setup 6 nicht gefunden. Anwendung liegt bereit in:
   echo dist\EventTechBarcodeManager\EventTechBarcodeManager.exe

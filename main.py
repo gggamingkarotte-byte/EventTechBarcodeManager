@@ -4,6 +4,7 @@ import base64
 from copy import deepcopy
 import html
 import json
+import shutil
 import subprocess
 import sqlite3
 
@@ -47,7 +48,14 @@ from modules.events import (
     EVENT_STATUSES,
     ReservationConflictError,
     delete_event as remove_event,
+    open_return_quantity,
     save_event as persist_event,
+)
+from modules.updater import (
+    RELEASES_PAGE_URL,
+    UpdateCandidate,
+    download_update,
+    latest_update,
 )
 
 
@@ -77,6 +85,30 @@ class CloudSyncWorker(QThread):
             self.completed.emit({"records": self.client.pull(), "conflicts": []})
         except Exception as exc:
             self.failed.emit(str(exc))
+
+
+class UpdateWorker(QThread):
+    completed = Signal(object)
+    failed = Signal(str)
+    progress = Signal(int)
+
+    def __init__(self, action: str, candidate: UpdateCandidate | None = None, parent=None):
+        super().__init__(parent)
+        self.action = action
+        self.candidate = candidate
+
+    def run(self):
+        try:
+            if self.action == "check":
+                result = latest_update(APP_VERSION)
+            elif self.action == "download" and self.candidate is not None:
+                result = download_update(self.candidate, self.progress.emit)
+            else:
+                raise ValueError("Unbekannter Update-Schritt.")
+        except Exception as exc:
+            self.failed.emit(str(exc))
+        else:
+            self.completed.emit(result)
 
 
 class SyncConflictDialog(QDialog):
@@ -1312,6 +1344,8 @@ class MainWindow(QMainWindow):
         self._sync_snapshot = None
         self._sync_client = None
         self._sync_automatic = False
+        self._update_worker = None
+        self._update_action = None
         self.ipad_server = None
         self.scan_bridge = ScanBridge(self)
         self.scan_bridge.barcode_received.connect(self.process_ipad_scan)
@@ -1391,7 +1425,8 @@ class MainWindow(QMainWindow):
         for key, title in [
             ("articles", "Artikel"), ("warehouses", "Lager"),
             ("boxes", "Lagerplätze"), ("defect", "Defekte Geräte"),
-            ("repairs", "In Reparatur"),
+            ("repairs", "In Reparatur"), ("maintenance", "Wartung"),
+            ("open_returns", "Offene Rückgaben"),
         ]:
             card = QLabel()
             card.setProperty("class", "card")
@@ -1432,8 +1467,16 @@ class MainWindow(QMainWindow):
             "boxes": self.db.query("SELECT COUNT(*) c FROM boxes")[0]["c"],
             "defect": self.db.query("SELECT COUNT(*) c FROM articles WHERE status='Defekt'")[0]["c"],
             "repairs": self.db.query("SELECT COUNT(*) c FROM articles WHERE status='In Reparatur'")[0]["c"],
+            "maintenance": self.db.query(
+                "SELECT COUNT(*) c FROM articles WHERE status='Wartung erforderlich'"
+            )[0]["c"],
+            "open_returns": open_return_quantity(self.db),
         }
-        names = {"articles": "Artikel", "warehouses": "Lager", "boxes": "Lagerplätze", "defect": "Defekte Geräte", "repairs": "In Reparatur"}
+        names = {
+            "articles": "Artikel", "warehouses": "Lager", "boxes": "Lagerplätze",
+            "defect": "Defekte Geräte", "repairs": "In Reparatur",
+            "maintenance": "Wartung", "open_returns": "Offene Rückgaben",
+        }
         for key, value in counts.items():
             self.dashboard_labels[key].setText(f"{names[key]}\n{value}")
         rows = self.db.query(
@@ -3072,6 +3115,11 @@ class MainWindow(QMainWindow):
         cloud_layout.addWidget(self.sync_now_button)
         self.cloud_sync_status = QLabel("Cloud-Synchronisierung ist noch nicht eingerichtet.")
         self.cloud_sync_status.setWordWrap(True)
+        last_sync = self.read_setting("cloud_last_sync")
+        if last_sync:
+            self.cloud_sync_status.setText(
+                f"Cloud-Synchronisierung eingerichtet. Zuletzt erfolgreich: {last_sync}"
+            )
         cloud_layout.addWidget(self.cloud_sync_status)
         cloud_note = QLabel(
             "Kein Benutzer-Login: alle PCs verwenden denselben Schlüssel. Der Schlüssel wird auf diesem PC "
@@ -3085,6 +3133,31 @@ class MainWindow(QMainWindow):
         cloud_layout.addWidget(cloud_note)
         cloud_layout.addStretch()
         tabs.addTab(cloud_tab, "Cloud-Synchronisierung")
+
+        update_tab = QWidget()
+        update_layout = QVBoxLayout(update_tab)
+        update_info = QLabel(
+            f"Installierte Version: {APP_VERSION}. Die App prüft offizielle GitHub-Releases und "
+            "lädt Updates erst nach deiner Bestätigung herunter. Der Installer wird vor dem Start "
+            "auf seine SHA-256-Prüfsumme geprüft."
+        )
+        update_info.setWordWrap(True)
+        update_layout.addWidget(update_info)
+        self.update_status = QLabel("Noch nicht nach Updates gesucht.")
+        self.update_status.setWordWrap(True)
+        update_layout.addWidget(self.update_status)
+        update_buttons = QHBoxLayout()
+        self.update_check_button = QPushButton("Nach Updates suchen")
+        self.update_check_button.clicked.connect(self.check_for_updates)
+        release_page_button = QPushButton("GitHub-Releases öffnen")
+        release_page_button.clicked.connect(
+            lambda: self._open_release_page(RELEASES_PAGE_URL)
+        )
+        update_buttons.addWidget(self.update_check_button)
+        update_buttons.addWidget(release_page_button)
+        update_layout.addLayout(update_buttons)
+        update_layout.addStretch()
+        tabs.addTab(update_tab, "Software-Update")
 
         backup_tab = QWidget()
         backup_layout = QVBoxLayout(backup_tab)
@@ -3104,6 +3177,151 @@ class MainWindow(QMainWindow):
     def read_setting(self, key: str) -> str:
         rows = self.db.query("SELECT value FROM settings WHERE key=?", (key,))
         return rows[0]["value"] if rows else ""
+
+    def check_for_updates(self):
+        if self._update_worker and self._update_worker.isRunning():
+            return
+        self.update_check_button.setEnabled(False)
+        self.update_status.setText("Suche nach verfügbaren Versionen …")
+        self._start_update_worker("check")
+
+    def _start_update_worker(
+        self, action: str, candidate: UpdateCandidate | None = None
+    ):
+        self._update_action = action
+        worker = UpdateWorker(action, candidate, self)
+        worker.completed.connect(self._update_worker_completed)
+        worker.failed.connect(self._update_worker_failed)
+        worker.progress.connect(self._update_download_progress)
+        self._update_worker = worker
+        worker.start()
+
+    def _update_worker_is_finished(self, callback, *args) -> bool:
+        worker = self._update_worker
+        if worker and not worker.isFinished():
+            QTimer.singleShot(50, lambda: callback(*args))
+            return False
+        self._update_worker = None
+        if worker:
+            worker.deleteLater()
+        return True
+
+    def _update_worker_completed(self, result):
+        if not self._update_worker_is_finished(self._update_worker_completed, result):
+            return
+        action = self._update_action
+        self._update_action = None
+        if action == "check":
+            self._handle_update_check(result)
+        elif action == "download":
+            self._launch_downloaded_update(Path(result))
+        if not self._update_worker or not self._update_worker.isRunning():
+            self.update_check_button.setEnabled(True)
+
+    def _update_worker_failed(self, message: str):
+        if not self._update_worker_is_finished(self._update_worker_failed, message):
+            return
+        action = self._update_action
+        self._update_action = None
+        self.update_check_button.setEnabled(True)
+        if action == "download":
+            self.update_status.setText(f"Update-Download fehlgeschlagen: {message}")
+            QMessageBox.critical(self, "Software-Update", self.update_status.text())
+        else:
+            self.update_status.setText(f"Update-Prüfung fehlgeschlagen: {message}")
+            QMessageBox.warning(self, "Software-Update", self.update_status.text())
+
+    def _update_download_progress(self, percentage: int):
+        self.update_status.setText(f"Update wird heruntergeladen … {percentage}%")
+
+    def _open_release_page(self, url: str):
+        if not QDesktopServices.openUrl(QUrl(url)):
+            QMessageBox.warning(
+                self,
+                "Software-Update",
+                "Die Release-Seite konnte nicht im Standardbrowser geöffnet werden.",
+            )
+
+    def _handle_update_check(self, candidate: UpdateCandidate | None):
+        if candidate is None:
+            self.update_status.setText(f"Du verwendest die aktuelle Version {APP_VERSION}.")
+            QMessageBox.information(self, "Software-Update", self.update_status.text())
+            return
+        if not candidate.can_install:
+            self.update_status.setText(
+                f"Version {candidate.version} ist verfügbar, aber kein passendes, "
+                "prüfbares Installationspaket für dieses System wurde gefunden."
+            )
+            QMessageBox.information(
+                self,
+                "Software-Update",
+                f"{self.update_status.text()}\n\nDie offizielle Release-Seite wird geöffnet.",
+            )
+            self._open_release_page(candidate.release_url)
+            return
+        if sys.platform.startswith("linux") and (
+            not shutil.which("pkexec") or not shutil.which("apt-get")
+        ):
+            self.update_status.setText(
+                f"Version {candidate.version} ist verfügbar. Für die automatische Linux-Installation "
+                "werden pkexec und apt-get benötigt."
+            )
+            QMessageBox.information(
+                self,
+                "Software-Update",
+                f"{self.update_status.text()}\n\nDie offizielle Release-Seite wird geöffnet.",
+            )
+            self._open_release_page(candidate.release_url)
+            return
+
+        size_mb = candidate.size / (1024 * 1024)
+        install_text = (
+            f"Version {candidate.version} ist verfügbar "
+            f"({candidate.asset_name}, {size_mb:.1f} MB).\n\n"
+            "Soll das geprüfte Installationspaket heruntergeladen und gestartet werden?"
+        )
+        if QMessageBox.question(
+            self,
+            "Software-Update verfügbar",
+            install_text,
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.No,
+        ) != QMessageBox.Yes:
+            self.update_status.setText(f"Update {candidate.version} ist verfügbar.")
+            return
+        self.update_check_button.setEnabled(False)
+        self.update_status.setText("Update wird heruntergeladen …")
+        self._start_update_worker("download", candidate)
+
+    def _launch_downloaded_update(self, installer_path: Path):
+        if sys.platform == "win32" and installer_path.suffix.lower() == ".exe":
+            command = [str(installer_path)]
+        elif sys.platform.startswith("linux") and installer_path.suffix.lower() == ".deb":
+            pkexec = shutil.which("pkexec")
+            apt_get = shutil.which("apt-get")
+            if not pkexec or not apt_get:
+                self.update_status.setText(
+                    "Das Paket wurde heruntergeladen, aber pkexec oder apt-get ist nicht verfügbar."
+                )
+                QMessageBox.warning(self, "Software-Update", self.update_status.text())
+                self._open_release_page(RELEASES_PAGE_URL)
+                return
+            command = [pkexec, apt_get, "install", "-y", str(installer_path)]
+        else:
+            self.update_status.setText(
+                "Das heruntergeladene Paket kann auf diesem Betriebssystem nicht automatisch gestartet werden."
+            )
+            QMessageBox.warning(self, "Software-Update", self.update_status.text())
+            self._open_release_page(RELEASES_PAGE_URL)
+            return
+        try:
+            subprocess.Popen(command, close_fds=True)
+        except OSError as exc:
+            self.update_status.setText(f"Installer konnte nicht gestartet werden: {exc}")
+            QMessageBox.critical(self, "Software-Update", self.update_status.text())
+            return
+        self.update_status.setText("Installer wurde gestartet. Die App wird geschlossen.")
+        self.close()
 
     def detect_scanner_devices(self):
         if sys.platform != "win32":
@@ -3399,7 +3617,10 @@ class MainWindow(QMainWindow):
             self._set_cloud_sync_busy(False)
             dialog = SyncConflictDialog(plan["conflicts"], self)
             if dialog.exec() != QDialog.Accepted:
-                self._finish_cloud_sync("Synchronisierung abgebrochen; lokale Daten bleiben erhalten.")
+                self._finish_cloud_sync(
+                    "Synchronisierung abgebrochen; lokale Daten bleiben erhalten.",
+                    successful=False,
+                )
                 return
             for conflict, choice in zip(plan["conflicts"], dialog.selected_choices()):
                 if choice == "local":
@@ -3444,8 +3665,27 @@ class MainWindow(QMainWindow):
         self._sync_action = None
         self._finish_cloud_sync(message, error=True)
 
-    def _finish_cloud_sync(self, message: str, error: bool = False):
+    def _finish_cloud_sync(
+        self, message: str, error: bool = False, successful: bool = True
+    ):
         self._set_cloud_sync_busy(False)
+        if not error and successful:
+            from datetime import datetime
+            last_sync = datetime.now().astimezone().strftime("%d.%m.%Y %H:%M")
+            try:
+                self.db.execute(
+                    "INSERT INTO settings(key,value) VALUES('cloud_last_sync',?) "
+                    "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                    (last_sync,),
+                )
+            except Exception as exc:
+                message = f"{message}\nLetzter erfolgreicher Zeitpunkt konnte nicht gespeichert werden: {exc}"
+            else:
+                message = f"{message}\nZuletzt erfolgreich: {last_sync}"
+        else:
+            last_sync = self.read_setting("cloud_last_sync")
+            if last_sync:
+                message = f"{message}\nZuletzt erfolgreich: {last_sync}"
         self.cloud_sync_status.setText(message)
         if error and not self._sync_automatic:
             QMessageBox.critical(self, "Cloud-Synchronisierung", message)
@@ -3540,6 +3780,14 @@ class MainWindow(QMainWindow):
             QMessageBox.information(
                 self, "Synchronisierung läuft",
                 "Bitte warte, bis die Cloud-Synchronisierung abgeschlossen ist, und schließe die App danach.",
+            )
+            event.ignore()
+            return
+        if self._update_worker and self._update_worker.isRunning():
+            QMessageBox.information(
+                self,
+                "Update läuft",
+                "Bitte warte, bis die Update-Prüfung oder der Download abgeschlossen ist.",
             )
             event.ignore()
             return
