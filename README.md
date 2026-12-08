@@ -166,7 +166,9 @@ gehören niemals in die Webseite oder das öffentliche Repository.
    aus. Die Migration sperrt alle noch nicht freigegebenen Konten sowohl für Bestandsdaten als auch für
    Datei-Anhänge.
 5. Führe `supabase\migrations\202611270001_eventtech_events.sql` aus, damit die Eventverwaltung in Web und
-   Desktop über dieselben Cloud-Datensätze synchronisiert wird.
+   Desktop über dieselben Cloud-Datensätze synchronisiert wird. Führe danach
+   `supabase\migrations\202612080001_eventtech_web_admin_approval.sql` aus, damit Admins neue Konten direkt
+   mit Adminrechten freigeben können.
 6. Weise deinem Konto im Supabase **SQL Editor** einmalig die Adminrolle zu. Ersetze den Platzhalter durch
    deine Admin-E-Mail-Adresse:
 
@@ -191,9 +193,9 @@ gehören niemals in die Webseite oder das öffentliche Repository.
    Der Workflow `.github\workflows\deploy-web.yml` veröffentlicht den Ordner `web` automatisch nach Pushes
    auf `main`; ein manueller Start ist auch unter **Actions → Deploy inventory web app → Run workflow** möglich.
 10. Rufe `https://gggamingkarotte-byte.github.io/EventTechBarcodeManager/` auf und melde dich mit deinem
-   Admin-Konto an. In **Einstellungen → Konten freigeben** kannst du neue Registrierungen genehmigen oder
-   ablehnen. Die Anmeldung bleibt auf dem jeweiligen Browser gespeichert; auf gemeinsam genutzten Geräten
-   nach der Nutzung abmelden.
+   Admin-Konto an. In **Einstellungen → Neue Konten freigeben** kannst du Registrierungen
+   normal freigeben, **Als Admin freigeben** oder ablehnen. Die Anmeldung bleibt auf dem jeweiligen Browser
+   gespeichert; auf gemeinsam genutzten Geräten nach der Nutzung abmelden.
 
 Die voreingestellte Browserverbindung kann bei Bedarf unter **Einstellungen → Supabase-Verbindung** als
 passwortgeschützte JSON-Datei exportiert oder importiert werden. Die Website-Datei enthält nur Projekt-URL

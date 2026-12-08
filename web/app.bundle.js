@@ -84897,17 +84897,20 @@ Trotzdem speichern?`)) return;
         <div><strong>${escapeHtml(user.email || "E-Mail nicht verf\xFCgbar")}</strong><small>Registriert: ${escapeHtml(new Date(user.created_at).toLocaleDateString("de-DE"))}</small></div>
         <div class="feature-actions">
           <button class="button button-primary" type="button" data-user-action="approve" data-user-id="${escapeHtml(user.user_id)}">Freigeben</button>
+          <button class="button button-quiet" type="button" data-user-action="approve-admin" data-user-id="${escapeHtml(user.user_id)}">Als Admin freigeben</button>
           <button class="button button-quiet" type="button" data-user-action="deny" data-user-id="${escapeHtml(user.user_id)}">Ablehnen</button>
         </div>
       </div>`).join("") : '<p class="gate-footnote">Keine offenen Freigabeanfragen.</p>';
   }
-  async function updateUserApproval(userId, approved) {
-    await apiRequest("/rest/v1/rpc/eventtech_web_set_user_approval", {
+  async function updateUserApproval(userId, action) {
+    const isAdminApproval = action === "approve-admin";
+    const approved = action !== "deny";
+    await apiRequest(`/rest/v1/rpc/${isAdminApproval ? "eventtech_web_approve_user_as_admin" : "eventtech_web_set_user_approval"}`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ p_user_id: userId, p_approved: approved })
+      body: JSON.stringify(isAdminApproval ? { p_user_id: userId } : { p_user_id: userId, p_approved: approved })
     });
-    showToast(approved ? "Konto wurde freigegeben." : "Konto wurde abgelehnt.");
+    showToast(isAdminApproval ? "Konto wurde freigegeben und zum Admin gemacht." : approved ? "Konto wurde freigegeben." : "Konto wurde abgelehnt.");
     try {
       await loadPendingUsers();
     } catch (error) {
@@ -85235,8 +85238,13 @@ Trotzdem speichern?`)) return;
     elements["pending-users-list"].addEventListener("click", (event) => {
       const button = event.target.closest("[data-user-action]");
       if (!button) return;
-      const approved = button.dataset.userAction === "approve";
-      updateUserApproval(button.dataset.userId, approved).catch((error) => showToast(`Freigabe konnte nicht gespeichert werden: ${error.message}`, true));
+      const action = button.dataset.userAction;
+      if (!["approve", "approve-admin", "deny"].includes(action)) return;
+      if (action === "approve-admin") {
+        const email = button.closest(".pending-user")?.querySelector("strong")?.textContent || "Dieses Konto";
+        if (!window.confirm(`${email} als Admin freigeben? Admins k\xF6nnen weitere Konten freigeben.`)) return;
+      }
+      updateUserApproval(button.dataset.userId, action).catch((error) => showToast(`Freigabe konnte nicht gespeichert werden: ${error.message}`, true));
     });
     elements["refresh-button"].addEventListener("click", () => loadInventory(true));
     elements["search-input"].addEventListener("input", renderInventory);
